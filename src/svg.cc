@@ -45,7 +45,24 @@ dv_svg *dv_svg_load(const unsigned char *bytes, size_t n, unsigned &width, unsig
 	rsvg_handle_set_dpi(r, 96.0);
 	if (!width) {
 		double w, h;
-		if (!rsvg_handle_get_intrinsic_size_in_pixels(r, &w, &h)) {
+#if LIBRSVG_CHECK_VERSION(2, 52, 0)
+		const bool have_size = rsvg_handle_get_intrinsic_size_in_pixels(r, &w, &h);
+#else
+		// Kylin's librsvg 2.48 exposes the resolved size through the legacy API.
+		gboolean has_width, has_height;
+		RsvgLength intrinsic_width{}, intrinsic_height{};
+		rsvg_handle_get_intrinsic_dimensions(r, &has_width, &intrinsic_width,
+						     &has_height, &intrinsic_height, nullptr, nullptr);
+		const bool have_size = has_width && has_height &&
+		    intrinsic_width.unit != RSVG_UNIT_PERCENT && intrinsic_height.unit != RSVG_UNIT_PERCENT;
+		if (have_size) {
+			RsvgDimensionData dimensions{};
+			rsvg_handle_get_dimensions(r, &dimensions);
+			w = dimensions.em;
+			h = dimensions.ex;
+		}
+#endif
+		if (!have_size) {
 			gboolean view;
 			RsvgRectangle box{};
 			rsvg_handle_get_intrinsic_dimensions(r, nullptr, nullptr, nullptr, nullptr,

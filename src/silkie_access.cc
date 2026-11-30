@@ -182,7 +182,10 @@ static Json parse_json(const std::string &encoded)
 	// Stream long documents in the chunks accepted by json-c's int API.
 	size_t depth = 0, max_depth = 1;
 	bool string = false, escaped = false;
-	for (char c : text) {
+	for (size_t offset = 0; offset < text.size();) {
+		uint32_t c;
+		if (!dv_text::utf8_next(text, &offset, &c))
+			return {nullptr, json_object_put};
 		if (escaped) {
 			escaped = false;
 			continue;
@@ -201,12 +204,17 @@ static Json parse_json(const std::string &encoded)
 	auto *tok = json_tokener_new_ex(static_cast<int>(max_depth));
 	if (!tok)
 		return {nullptr, json_object_put};
-	json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+	json_tokener_set_flags(tok, JSON_TOKENER_STRICT);
 	Json value{nullptr, json_object_put};
 	for (size_t at = 0; at < text.size();) {
 		auto length = int(std::min<size_t>(text.size() - at, INT_MAX));
 		value.reset(json_tokener_parse_ex(tok, text.data() + at, length));
+#if JSON_C_VERSION_NUM >= 0x000e00
 		at += json_tokener_get_parse_end(tok);
+#else
+		// json-c 0.13 exposes the offset on the tokener itself.
+		at += tok->char_offset;
+#endif
 		if (json_tokener_get_error(tok) != json_tokener_continue) {
 			if (at != text.size() || json_tokener_get_error(tok) != json_tokener_success)
 				value.reset();
