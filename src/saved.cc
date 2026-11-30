@@ -134,7 +134,6 @@ dv_sessions_save(const char *path, struct dv_buf *report)
 		TAILQ_FOREACH(w, &s->desktop.windows, entry) {
 			const struct dv_geom	*g = w->zoomed ? &w->saved : &w->geom;
 			char			 cwd[DV_PATH_MAX];
-			unsigned		 i;
 
 			nwin++;
 			snprintf(line, sizeof line,
@@ -145,10 +144,14 @@ dv_sessions_save(const char *path, struct dv_buf *report)
 			put_str(&b, "title", w->title);
 			proc_cwd(w, cwd, sizeof cwd);
 			put_str(&b, "cwd", cwd);
-			for (i = 0; i < w->cmdv_len; i += (unsigned)strlen(w->cmdv + i) + 1)
-				put_str(&b, "arg", w->cmdv + i);
+			for (size_t i = 0; i < w->cmdv.len;) {
+				auto *arg = reinterpret_cast<const char *>(w->cmdv.data + i);
+				put_str(&b, "arg", arg);
+				i += strlen(arg) + 1;
+			}
 			dv_buf_append(&b, "end\n", 4);
 		}
+		dv_layout_write(s, &b);
 	}
 	mkdirs(path);
 	snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -175,31 +178,33 @@ int
 dv_sessions_restore(const char *path, struct dv_buf *report)
 {
 	FILE			*f = fopen(path, "r");
-	char			 line[2048], msg[DV_PATH_MAX + 64];
+	char			*line = nullptr, msg[DV_PATH_MAX + 64];
+	size_t			 cap = 0;
 	struct dv_session	*s = NULL;
 	struct dv_window	*w = NULL, *focus = NULL;
 	int			 skipping = 0, nsess = 0, nwin = 0;
+	bool			 tmux = false;
 	/* a window being read */
 	unsigned		 wid = 0, wcols = 0, wrows = 0;
 	int			 wx = 0, wy = 0, wz = 0, wframed = 1, wzoomed = 0, whidden = 0,
 				 wfocused = 0, wlocked = 0;
 	char			 wtitle[64] = "", wcwd[DV_PATH_MAX] = "";
-	char			*wargv[64];
-	int			 wargc = 0;
+	std::vector<std::string>	 args;
 
 	if (f == NULL) {
 		snprintf(msg, sizeof msg, "cannot read %s: %s\n", path, strerror(errno));
 		dv_buf_append(report, msg, strlen(msg));
 		return (0);
 	}
-	if (fgets(line, sizeof line, f) == NULL ||
+	if (getline(&line, &cap, f) < 0 ||
 	    strncmp(line, "odin-seat-sessions ", sizeof "odin-seat-sessions " - 1) != 0) {
 		fclose(f);
+		free(line);
 		snprintf(msg, sizeof msg, "%s is not a odin-seat sessions file\n", path);
 		dv_buf_append(report, msg, strlen(msg));
 		return (0);
 	}
-	while (fgets(line, sizeof line, f) != NULL) {
+	while (getline(&line, &cap, f) >= 0) {
 		size_t	n = strlen(line);
 
 		if (n > 0 && line[n - 1] == '\n')
@@ -207,12 +212,15 @@ dv_sessions_restore(const char *path, struct dv_buf *report)
 		if (strncmp(line, "session ", 8) == 0) {
 			struct dv_size	sz;
 
+			if (s != nullptr)
+				dv_layout_restore(s, tmux);
+			tmux = false;
 			memset(&sz, 0, sizeof sz);
 			sscanf(line + 8, "%u %u", &sz.cols, &sz.rows);
 			s = NULL;
 			skipping = 0;
 			/* the name follows; create once it is known */
-			if (fgets(line, sizeof line, f) == NULL)
+			if (getline(&line, &cap, f) < 0)
 				break;
 			n = strlen(line);
 			if (n > 0 && line[n - 1] == '\n')
@@ -236,7 +244,7 @@ dv_sessions_restore(const char *path, struct dv_buf *report)
 			nsess++;
 			focus = NULL;
 		} else if (strncmp(line, "window ", 7) == 0) {
-			wargc = 0;
+			args.clear();
 			wtitle[0] = wcwd[0] = '\0';
 			sscanf(line + 7, "%u %d %d %u %u %d %d %d %d %d %d", &wid, &wx, &wy, &wcols,
 			    &wrows, &wz, &wframed, &wzoomed, &whidden, &wfocused, &wlocked);
@@ -248,15 +256,24 @@ dv_sessions_restore(const char *path, struct dv_buf *report)
 			dv_strlcpy(wcwd, line + 4, sizeof wcwd);
 		} else if (strncmp(line, "arg ", 4) == 0) {
 			unescape(line + 4);
-			if (wargc < 63)
-				wargv[wargc++] = xstrdup(line + 4);
+			args.emplace_back(line + 4);
+		} else if (s != nullptr && strcmp(line, "layout-mode 1") == 0) {
+			tmux = true;
+		} else if (s != nullptr && strncmp(line, "layout-tab ", 11) == 0) {
+			if (!dv_layout_read_tab(s, line + 11)) {
+				snprintf(msg, sizeof msg, "could not restore a window layout in session %s\n", s->name);
+				dv_buf_append(report, msg, strlen(msg));
+			}
+		} else if (s != nullptr && strncmp(line, "layout-last ", 12) == 0) {
+			dv_layout_read_last(s, line + 12);
 		} else if (strcmp(line, "end") == 0) {
-			int	i;
-
-			wargv[wargc] = NULL;
 			if (s != NULL && !skipping) {
-				w = dv_window_open(s, NULL, wargc > 0 ? wargv : NULL, 0,
-				    wcwd[0] ? wcwd : NULL);
+				std::vector<char *> argv;
+				for (auto &arg : args)
+					argv.push_back(arg.data());
+				argv.push_back(nullptr);
+				w = dv_window_open(s, NULL, argv.data(), 0,
+				    wcwd[0] ? wcwd : NULL, true);
 				if (w != NULL) {
 					nwin++;
 					if (dv_window_find(s, wid) == NULL && wid > 0)
@@ -284,15 +301,22 @@ dv_sessions_restore(const char *path, struct dv_buf *report)
 					snprintf(msg, sizeof msg, "window %u: failed to start\n", wid);
 					dv_buf_append(report, msg, strlen(msg));
 				}
-				if (s->desktop.focused == nullptr || focus != NULL)
-					s->desktop.focused = focus != NULL ? focus : s->desktop.focused;
+				if (focus != nullptr || (w != nullptr && !w->hidden))
+					s->desktop.focused = focus != nullptr ? focus : w;
 			}
-			for (i = 0; i < wargc; i++)
-				free(wargv[i]);
-			wargc = 0;
+			args.clear();
 		}
 	}
+	if (s != nullptr)
+		dv_layout_restore(s, tmux);
+	bool failed = !feof(f) || ferror(f);
 	fclose(f);
+	free(line);
+	if (failed) {
+		snprintf(msg, sizeof msg, "cannot finish reading %s\n", path);
+		dv_buf_append(report, msg, strlen(msg));
+		return (0);
+	}
 	snprintf(msg, sizeof msg, "restored %d session%s, %d window%s from %s\n", nsess,
 	    nsess == 1 ? "" : "s", nwin, nwin == 1 ? "" : "s", path);
 	dv_buf_append(report, msg, strlen(msg));

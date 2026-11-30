@@ -41,3 +41,16 @@ void		 dv_host_passthrough(struct dv_session *, const char *, size_t);
 void		 dv_mouse_inject(struct dv_peer *, unsigned vx, unsigned vy,
 		    unsigned code, int press);
 void		 dv_silkie_peers_changed(struct dv_session *);
+
+void dv_silkie_clear_selection(dv_window *);
+void dv_silkie_release_actions(dv_peer *);
+void dv_participants_detach(dv_peer *);
+void dv_participant_key(dv_participant &, std::string_view key, std::string_view encoded);
+void dv_participant_release_keys(dv_participant &);
+bool dv_decode_participant_key(std::string_view, dv_key &, std::string &, std::string_view &);
+void dv_participant_mouse_fallback(dv_peer *, dv_participant &, dv_window *,
+    int x, int y, int subx, int suby, unsigned code, bool press, bool content, unsigned steps);
+uint64_t dv_participant_pointer(dv_peer *, uint64_t host_id, dv_window *focus);
+void dv_mouse_focus(dv_window *);
+
+std::string dv_reading_fields(dv_reading_hint);

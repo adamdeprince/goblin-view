@@ -11,11 +11,16 @@
  */
 
 #include "silkie.hpp"
+#include "silkie_access.hpp"
+#include "text_codec.hpp"
 #include "pstatus.hpp"
 #include "pointer_coordinates.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <bit>
 #include <float.h>
+#include <cmath>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -41,7 +46,8 @@ enum {
 	Q_SCROLL,
 	Q_TABLET,
 	Q_FONT,
-	Q_LAST = Q_FONT,
+	Q_PARTICIPANTS,
+	Q_LAST = Q_PARTICIPANTS,
 	/* Queries that follow a brush, numbered by it. */
 	Q_INK_SYNC = 0x60000000,
 	Q_INK_SYNC_MASK = 0x1fffffff
@@ -49,7 +55,7 @@ enum {
 
 static const char *const k_selectors[] = {
 	"caps", "display", "frame", "gesture", "haptic", "ink",
-	"latency", "scroll", "tablet-pointer", "font", "depth", nullptr
+	"latency", "scroll", "tablet-pointer", "font", "depth", "keyboard-participants", "actions", "selection", "flow", "speech", "a11y", nullptr
 };
 
 /* The numbers the font protocol accepts, until a terminal says what it does. */
@@ -69,6 +75,7 @@ dv_silkie_probe(void)
 	    "\033]777;scroll;v=1:op=query:id=17349530\033\\"
 	    "\033]777;tablet-pointer;v=1:op=query:id=17349531\033\\"
 	    "\033]777;font;v=1:op=query:id=17349532\033\\"
+	    "\033]777;keyboard-participants;v=1:op=query:id=17349533\033\\"
 	    "\033]7501;?\033\\");
 }
 
@@ -101,6 +108,7 @@ dv_silkie_peers_changed(struct dv_session *)
 /* ---- field frames -------------------------------------------------- */
 
 struct silk_f {
+	dv_participant *person = nullptr;
 	std::string		 buf;
 	int			 n = 0;
 	std::vector<char *>	 key;
@@ -133,28 +141,11 @@ strf(const char *fmt, ...)
 static int
 parse_i64(const char *val, long long min, long long max, long long *ans)
 {
-	int		 neg;
-	const char	*p;
-	long long	 v;
-
-	if (val == nullptr || val[0] == '\0')
-		return (0);
-	neg = val[0] == '-';
-	p = val + neg;
-	if (*p < '0' || *p > '9')
-		return (0);
-	v = 0;
-	for (; *p >= '0' && *p <= '9'; p++) {
-		if (v > 1000000000000000ll)
-			return (0);
-		v = v * 10 + (*p - '0');
-	}
-	if (*p != '\0')
-		return (0);
-	if (neg)
-		v = -v;
-	if (v < min || v > max)
-		return (0);
+	long long v;
+	if (!val) return 0;
+	const char *end = val + strlen(val);
+	auto result = std::from_chars(val, end, v);
+	if (result.ec != std::errc{} || result.ptr != end || v < min || v > max) return 0;
 	*ans = v;
 	return (1);
 }
@@ -231,6 +222,14 @@ fields_join(const struct silk_f *f)
 		out += f->val[i];
 	}
 	return (out);
+}
+
+static dv_wire_fields
+wire_fields(const silk_f &f)
+{
+	dv_wire_fields result;
+	for (int i = 0; i < f.n; ++i) result.emplace(f.key[i], f.val[i]);
+	return result;
 }
 
 static int
@@ -335,6 +334,270 @@ host_fields(struct dv_session *s, const char *sel, const std::string &fields)
 		return;
 	buf = strf("\033]777;%s;", sel) + fields + "\033\\";
 	dv_host_passthrough(s, buf.data(), buf.size());
+}
+
+static constexpr char participant_selector[] = "keyboard-participants";
+
+static void
+participant_report(const dv_participant &person, const char *op, std::string suffix = {})
+{
+	if (person.window && person.window->screen.silk_participants)
+		pty_fields(person.window, participant_selector, std::string("v=1:op=") +
+		    op + ":participant=" + std::to_string(person.id) + suffix);
+}
+
+static void
+release_pad_buttons(dv_participant &person)
+{
+	for (auto &[control, held] : person.pad_buttons)
+		pty_fields(person.window, "tablet-pointer", strf(
+		    "v=1:op=event:kind=3:device=%d:button=%d:state=0:participant=%llu",
+		    control.first, control.second, (unsigned long long)person.id));
+	person.pad_buttons.clear();
+}
+
+static void
+participant_focus(dv_participant &person, dv_window *w)
+{
+	if (person.window == w)
+		return;
+	dv_participant_release_keys(person);
+	release_pad_buttons(person);
+	participant_report(person, "leave");
+	auto *previous = person.window;
+	person.window = w;
+	dv_window_report_focus(previous);
+	dv_window_report_focus(w);
+	participant_report(person, "join");
+}
+
+static void participant_release(dv_peer *, dv_participant &);
+static void cancel_participant_contacts(dv_peer *, uint64_t);
+
+void
+dv_participants_detach(dv_peer *p)
+{
+	if (p->participants) {
+		for (auto &[id, person] : *p->participants) {
+			participant_release(p, person);
+			participant_focus(person, nullptr);
+		}
+		delete p->participants;
+		p->participants = nullptr;
+	}
+	if (p->participant_reports) {
+		static constexpr char off[] = "\033]777;keyboard-participants;v=1:op=mode:mode=0\033\\";
+		dv_host_send_peer(p, off, sizeof off - 1);
+		p->participant_reports = false;
+	}
+}
+
+static void
+participant_program(dv_window *w, const silk_f &fields, const char *op, long long id)
+{
+	long long mode = -1, mouse = -1;
+	if (!ffield_int(&fields, "mode", 0, 1, &mode) ||
+	    !ffield_int(&fields, "mouse", 0, 1, &mouse))
+		return;
+	bool supported = offered(w->session, participant_selector);
+	bool &enabled = w->screen.silk_participants;
+	if (strcmp(op, "query") == 0 && id >= 0) {
+		pty_fields(w, participant_selector, strf("v=1:op=cap:id=%lld:caps=%d:mode=%d:mouse=%d",
+		    id, supported, enabled, supported && w->session->participant_mouse));
+	} else if (strcmp(op, "mode") == 0) {
+		bool previous = enabled;
+		if (mode >= 0) {
+			enabled = supported && mode;
+			w->screen.silk_mouse = enabled && mouse == 1 && w->session->participant_mouse;
+		}
+		pty_fields(w, participant_selector, strf("v=1:op=mode:mode=%d%s", enabled, w->screen.silk_mouse ? ":mouse=1" : ""));
+		if (enabled && !previous) {
+			pty_fields(w, participant_selector, "v=1:op=reset");
+			for (auto *p = dv_host_first_peer(); p; p = TAILQ_NEXT(p, entry))
+				if (p->session == w->session && p->participants)
+					for (auto &[key, person] : *p->participants)
+						if (person.window == w)
+							participant_report(person, "join");
+		}
+	}
+}
+
+// Implemented by the server for programs using ordinary keyboard input.
+__attribute__((weak)) void dv_participant_key(dv_participant &, std::string_view, std::string_view) {}
+__attribute__((weak)) void dv_participant_release_keys(dv_participant &) {}
+
+__attribute__((weak)) void dv_mouse_focus(dv_window *) {}
+
+static dv_window *silk_at(dv_session *, int, int);
+
+static dv_participant &
+participant_for(dv_peer *p, uint64_t host_id)
+{
+	if (!p->participants)
+		p->participants = new std::map<uint64_t, dv_participant>;
+	auto &person = (*p->participants)[host_id];
+	if (!person.id) {
+		if (p->session->next_participant == UINT64_MAX)
+			dv_fatal("participant IDs exhausted");
+		person.id = ++p->session->next_participant;
+	}
+	return person;
+}
+
+uint64_t
+dv_participant_pointer(dv_peer *p, uint64_t host_id, dv_window *focus)
+{
+	if (!p->display || !p->session || !host_id)
+		return 0;
+	auto &person = participant_for(p, host_id);
+	if (person.joined && focus)
+		participant_focus(person, focus);
+	return person.id;
+}
+
+__attribute__((weak)) void
+dv_participant_mouse_fallback(dv_peer *, dv_participant &, dv_window *, int, int,
+    int, int, unsigned, bool, bool, unsigned) {}
+
+static void
+participant_mouse(dv_peer *p, dv_participant &person, int px, int py,
+    unsigned code, bool press, unsigned buttons, unsigned steps)
+{
+	auto *s = p->session;
+	int cw = p->tty.xpixel ? p->tty.xpixel : DV_DEFAULT_XPIXEL;
+	int ch = p->tty.ypixel ? p->tty.ypixel : DV_DEFAULT_YPIXEL;
+	long long dx = static_cast<long long>(std::floor(double(px) / cw)) + p->view.vx;
+	long long dy = static_cast<long long>(std::floor(double(py) / ch)) + p->view.vy;
+	int x = std::clamp(dx, (long long)INT_MIN, (long long)INT_MAX);
+	int y = std::clamp(dy, (long long)INT_MIN, (long long)INT_MAX);
+	int subx = (px % cw + cw) % cw, suby = (py % ch + ch) % ch;
+	auto *w = person.capture ? person.capture : silk_at(s, x, y);
+	bool down = press && !(code & (32 | 64));
+	if (!w)
+		return;
+	int border = dv_window_framed(w);
+	long long lx = static_cast<long long>(x) - w->geom.x - border;
+	long long ly = static_cast<long long>(y) - w->geom.y - border;
+	bool content = lx >= 0 && lx < w->geom.cols && ly >= 0 && ly < w->geom.rows;
+	if (down && (code & ~(4u | 8u | 16u)) == 0 && person.joined)
+		participant_focus(person, w);
+	bool captured = person.capture != nullptr;
+	if (!captured && (!press || ((code & 32) && buttons)))
+		return;
+	if (!captured && down && content && (w->screen.silk_mouse || w->screen.mouse))
+		dv_mouse_focus(w);
+	if (down && !captured) {
+		person.capture = w;
+		person.capture_content = content;
+	}
+	person.buttons = buttons;
+	person.px = px;
+	person.py = py;
+	if (w->screen.silk_mouse && (captured ? person.capture_content : content)) {
+		int aw = s->desktop.xpixel ? s->desktop.xpixel : DV_DEFAULT_XPIXEL;
+		int ah = s->desktop.ypixel ? s->desktop.ypixel : DV_DEFAULT_YPIXEL;
+		auto [logical_x, logical_y] = dv_flow_logical(w->screen.flow, int64_t(w->lcols)*aw, int64_t(w->lrows)*ah,
+		    (lx+w->ox)*aw + int64_t(subx)*aw/cw, (ly+w->oy)*ah + int64_t(suby)*ah/ch);
+		auto fields = strf("v=1:op=mouse:participant=%llu:px=%lld:py=%lld:code=%u:press=%d:buttons=%u:steps=%u",
+		    (unsigned long long)person.id, (long long)logical_x, (long long)logical_y, code, press, buttons, steps);
+		pty_fields(w, participant_selector, fields);
+	} else
+		dv_participant_mouse_fallback(p, person, w, x, y, subx, suby, code,
+		    press, captured ? person.capture_content : content, steps);
+	if (!buttons)
+		person.capture = nullptr;
+}
+
+static void
+participant_release(dv_peer *p, dv_participant &person)
+{
+	cancel_participant_contacts(p, person.id);
+	while (person.capture && person.buttons) {
+		unsigned b = std::countr_zero(person.buttons);
+		unsigned code = b == 1 ? 2 : b == 2 ? 1 : b >= 3 ? 128 + b - 3 : b;
+		participant_mouse(p, person, person.px, person.py, code, false,
+		    person.buttons & ~(1u << b), 1);
+	}
+	person.capture = nullptr;
+}
+
+static bool
+participant_id(const silk_f *fields, uint64_t &host_id)
+{
+	const char *number = ffield(fields, "participant");
+	if (!number)
+		return false;
+	const char *end = number + strlen(number);
+	auto parsed = std::from_chars(number, end, host_id);
+	if (parsed.ec != std::errc{} || parsed.ptr != end || !host_id)
+		return false;
+	return true;
+}
+
+static void
+participant_input(dv_peer *p, const silk_f &fields, const char *op)
+{
+	if (!p->display || !p->participant_reports)
+		return;
+	if (!strcmp(op, "reset")) {
+		if (p->participants)
+			for (auto &[key, person] : *p->participants) {
+				participant_release(p, person);
+				participant_focus(person, nullptr);
+				person.joined = false;
+			}
+		return;
+	}
+	uint64_t host_id;
+	if (!participant_id(&fields, host_id))
+		return;
+	if (!strcmp(op, "mouse")) {
+		long long px = LLONG_MIN, py = LLONG_MIN, code = -1, press = -1, buttons = -1, steps = 1;
+		if (!ffield_int(&fields, "px", INT_MIN, INT_MAX, &px) ||
+		    !ffield_int(&fields, "py", INT_MIN, INT_MAX, &py) ||
+		    !ffield_int(&fields, "code", 0, 255, &code) ||
+		    !ffield_int(&fields, "press", 0, 1, &press) ||
+		    !ffield_int(&fields, "buttons", 0, UINT_MAX, &buttons) ||
+		    !ffield_int(&fields, "steps", 1, INT_MAX, &steps) ||
+		    px == LLONG_MIN || py == LLONG_MIN || code < 0 || press < 0 || buttons < 0)
+			return;
+		participant_mouse(p, participant_for(p, host_id), px, py, code, press, buttons, steps);
+		return;
+	}
+	if (!strcmp(op, "join")) {
+		auto &person = participant_for(p, host_id);
+		if (person.joined)
+			return;
+		person.held_keys.clear();
+		person.joined = true;
+		participant_focus(person, p->session->desktop.focused);
+		return;
+	}
+	if (!p->participants)
+		return;
+	auto it = p->participants->find(host_id);
+	if (it == p->participants->end() || !it->second.joined)
+		return;
+	auto &person = it->second;
+	if (!strcmp(op, "leave")) {
+		participant_release(p, person);
+		participant_focus(person, nullptr);
+		person.joined = false;
+	} else if (!strcmp(op, "key") && person.window && !person.window->hidden &&
+	    !person.window->aside) {
+		const char *data = ffield(&fields, "data");
+		if (!data || !*data)
+			return;
+		// The encoded field is copied into a newly framed OSC for subscribers.
+		size_t digits = strspn(data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+		if (!digits || (data[digits] && strcmp(data + digits, "=") && strcmp(data + digits, "==")))
+			return;
+		std::string key(strlen(data), 0);
+		long n = dv_b64_decode(data, key.size(),
+		    reinterpret_cast<unsigned char *>(key.data()), key.size());
+		if (n > 0)
+			dv_participant_key(person, std::string_view(key.data(), n), data);
+	}
 }
 
 /* ---- font styles ---------------------------------------------------- */
@@ -802,6 +1065,8 @@ dv_silkie_free_session(struct dv_session *s)
 void
 dv_silkie_free_peer(struct dv_peer *p)
 {
+	dv_access_detach(p);
+	dv_participants_detach(p);
 	free(p->silkie_blob);
 	delete p->silk_hit;
 	delete p->silk_desc;
@@ -811,6 +1076,20 @@ dv_silkie_free_peer(struct dv_peer *p)
 void
 dv_silkie_free_window(struct dv_window *w)
 {
+	dv_access_forget(w);
+	for (auto *p = dv_host_first_peer(); p; p = TAILQ_NEXT(p, entry))
+		if (p->participants)
+			for (auto &[id, person] : *p->participants) {
+				if (person.window == w) {
+					person.window = nullptr;
+					person.held_keys.clear();
+					person.pad_buttons.clear();
+				}
+				if (person.capture == w) {
+					person.capture = nullptr;
+					person.buttons = 0;
+				}
+			}
 	delete w->silk_live;
 	w->silk_live = nullptr;
 	delete w->silk_strokes;
@@ -839,6 +1118,13 @@ blob_get(const char *blob, const char *key, std::string *out)
 		p = nl + 1;
 	}
 	return (0);
+}
+
+bool
+dv_silkie_peer_offers(const dv_peer *p, const char *selector)
+{
+	std::string ext;
+	return p && blob_get(p->silkie_blob, "ext", &ext) && ext_has(ext.c_str(), selector);
 }
 
 int
@@ -1128,6 +1414,8 @@ dv_silkie_requery_display(struct dv_peer *p)
 	dv_host_send_peer(p, q.data(), q.size());
 }
 
+__attribute__((weak)) void dv_display_preference_changed(dv_window *w) { dv_window_report_size(w); }
+
 void
 dv_silkie_recompute(struct dv_session *s, struct dv_peer *first)
 {
@@ -1144,6 +1432,7 @@ dv_silkie_recompute(struct dv_session *s, struct dv_peer *first)
 
 	if (s == nullptr)
 		return;
+	s->participant_mouse = false;
 	if (s->silk_display != nullptr)
 		prev_disp = s->silk_display;
 	for (p = first; p != nullptr; p = TAILQ_NEXT(p, entry)) {
@@ -1152,6 +1441,7 @@ dv_silkie_recompute(struct dv_session *s, struct dv_peer *first)
 
 		if (!p->display || p->session != s)
 			continue;
+		p->view.flow = false;
 		if (blob_get(p->silkie_blob, "ext", &line)) {
 			char	*tok, *save;
 
@@ -1163,12 +1453,22 @@ dv_silkie_recompute(struct dv_session *s, struct dv_peer *first)
 				if (dot == nullptr || strcmp(dot + 1, "1") != 0)
 					continue;
 				name.assign(tok, (size_t)(dot - tok));
-				if (known_sel(name.c_str()))
+				if (known_sel(name.c_str()) && name != participant_selector)
 					ext_add(&ext, name.c_str());
+				if (name == "flow") p->view.flow = true;
 				if (name == "font")
 					peer_font = 1;
 				if (name == "depth")
 					peer_depth = 1;
+			}
+		}
+		if (dv_silkie_peer_has(p, participant_selector)) {
+			ext_add(&ext, participant_selector);
+			s->participant_mouse |= dv_silkie_peer_has(p, "participant-mouse");
+			if (!p->participant_reports) {
+				static constexpr char on[] = "\033]777;keyboard-participants;v=1:op=mode:mode=1:mouse=1\033\\";
+				dv_host_send_peer(p, on, sizeof on - 1);
+				p->participant_reports = true;
 			}
 		}
 		if (blob_get(p->silkie_blob, "display", &line))
@@ -1251,15 +1551,13 @@ dv_silkie_recompute(struct dv_session *s, struct dv_peer *first)
 			wg |= peer_wg;
 			if (!has_f)
 				f = "24,32,100";
-			if (!has_m)
-				m = "d,f,t,s";
+			// Direct bytes work even through a second SSH client inside a pane.
 			if (!have_fmt) {
 				format = f;
-				media = m;
+				media = "d";
 				have_fmt = 1;
 			} else {
 				csv_intersect(&format, f.c_str());
-				csv_intersect(&media, m.c_str());
 			}
 			peer_vector = csv_has(f.c_str(), "200");
 			peer_hdr = csv_has(f.c_str(), "64");
@@ -1351,7 +1649,7 @@ dv_silkie_recompute(struct dv_session *s, struct dv_peer *first)
 	 * them where pictures show at all.
 	 */
 	if (have_fmt)
-		for (const char *always : { "64", "200" })
+		for (const char *always : { "64", "200", "201" })
 			if (!csv_has(format.c_str(), always))
 				format += std::string(format.empty() ? "" : ",") + always;
 	dv_strset(&s->silk_ext, ext.c_str());
@@ -1383,9 +1681,14 @@ dv_silkie_recompute(struct dv_session *s, struct dv_peer *first)
 		s->silk_font_smax = smax;
 	}
 	if (prev_disp != display) {
+		const auto before = disp_split(prev_disp), after = disp_split(display);
+		bool preferences = false;
+		for (const char *key : {"appearance","high_contrast","differentiate_without_color","languages"})
+			preferences |= disp_get(before, key) != disp_get(after, key);
 		struct dv_window	*w;
 
 		TAILQ_FOREACH(w, &s->desktop.windows, entry) {
+			if (preferences) dv_display_preference_changed(w);
 			if (!w->screen.silk_display)
 				continue;
 			dv_strset(&w->screen.silk_shown, nullptr);
@@ -1430,7 +1733,8 @@ display_body(const struct silk_f *f)
 		"kind", "color", "bits", "gamut", "headroom", "scale",
 		"period", "ppi", "red_bits", "green_bits", "blue_bits",
 		"gray_bits", "precision", "output_bits", "output_type",
-		"output_dither", nullptr
+		"output_dither", "appearance", "high_contrast", "differentiate_without_color",
+		"languages", "eink_scheme", "mfg", "product", "make", "model", "connector", "description", nullptr
 	};
 	std::string	out;
 
@@ -1528,7 +1832,12 @@ dv_silkie_note(struct dv_host *h, const unsigned char *osc, size_t len)
 		const char	*key = nullptr;
 
 		(void)ffield_int(&f, "caps", 0, 2147483647ll, &caps);
-		if (strcmp(sel, "gesture") == 0)
+		if (strcmp(sel, participant_selector) == 0 && id == Q_PARTICIPANTS && caps == 1) {
+			key = participant_selector;
+			if (ffield(&f, "mouse") && !strcmp(ffield(&f, "mouse"), "1"))
+				note_line(h, "participant-mouse", "1");
+		}
+		else if (strcmp(sel, "gesture") == 0)
 			key = "gesture";
 		else if (strcmp(sel, "haptic") == 0)
 			key = "haptic";
@@ -1643,14 +1952,14 @@ mode_of(const struct dv_screen *sc, const char *sel)
 
 static void
 live_add(struct dv_window *w, int sel, int kind, int dev, int contact,
-    int x, int y, int buttons, int tool)
+    int x, int y, int buttons, int tool, uint64_t participant)
 {
 	struct dv_silk_live	*slot = nullptr;
 
 	if (w->silk_live == nullptr)
 		w->silk_live = new std::vector<struct dv_silk_live>;
 	for (auto &L : *w->silk_live) {
-		if (L.used && L.sel == sel && L.device == dev &&
+		if (L.used && L.participant == participant && L.sel == sel && L.device == dev &&
 		    L.contact == contact && L.kind == kind) {
 			slot = &L;
 			break;
@@ -1661,6 +1970,7 @@ live_add(struct dv_window *w, int sel, int kind, int dev, int contact,
 	if (slot == nullptr)
 		slot = &w->silk_live->emplace_back();
 	slot->used = 1;
+	slot->participant = participant;
 	slot->sel = sel;
 	slot->kind = kind;
 	slot->device = dev;
@@ -1672,13 +1982,13 @@ live_add(struct dv_window *w, int sel, int kind, int dev, int contact,
 }
 
 static void
-live_drop(struct dv_window *w, int sel, int dev, int contact)
+live_drop(struct dv_window *w, int sel, int kind, int dev, int contact, uint64_t participant)
 {
 	if (w == nullptr || w->silk_live == nullptr)
 		return;
 	for (auto &L : *w->silk_live)
-		if (L.used && L.sel == sel && L.device == dev &&
-		    L.contact == contact)
+		if (L.used && L.participant == participant && L.sel == sel && L.device == dev &&
+		    L.contact == contact && L.kind == kind)
 			L.used = 0;
 }
 
@@ -1694,12 +2004,12 @@ static unsigned	cell_px(const struct dv_session *, int);
  * many there are and whenever they attach.
  */
 static struct dv_silk_stroke *
-ink_find(struct dv_window *w, const struct dv_peer *p, int dev, int contact)
+ink_find(struct dv_window *w, const struct dv_peer *p, int dev, int contact, uint64_t participant)
 {
 	if (w == nullptr || w->silk_strokes == nullptr)
 		return (nullptr);
 	for (auto &st : *w->silk_strokes)
-		if (st.peer == p && st.device == dev && st.contact == contact)
+		if (st.peer == p && st.device == dev && st.contact == contact && st.participant == participant)
 			return (&st);
 	return (nullptr);
 }
@@ -1788,6 +2098,7 @@ ink_begin(struct dv_peer *p, struct dv_window *w, const struct silk_f *f, int de
 	    !brush_num(ffield(&b, "e"), &st.e))
 		return (0);
 	st.peer = p;
+	st.participant = f->person ? f->person->id : 0;
 	st.device = dev;
 	st.contact = contact;
 	st.id = id;
@@ -1800,7 +2111,7 @@ ink_begin(struct dv_peer *p, struct dv_window *w, const struct silk_f *f, int de
 		return (0);
 	if (w->silk_strokes == nullptr)
 		w->silk_strokes = new std::vector<struct dv_silk_stroke>;
-	if (auto *stale = ink_find(w, p, dev, contact))
+	if (auto *stale = ink_find(w, p, dev, contact, st.participant))
 		ink_finish(w, stale);
 	w->silk_strokes->push_back(std::move(st));
 	ink_point(w, &w->silk_strokes->back(), f, tx, ty);
@@ -1963,31 +2274,72 @@ pad_release(struct dv_session *s, struct dv_window *w)
 	s->silk_pad_win = 0;
 }
 
+static void
+cancel_live_contact(dv_window *w, dv_silk_live &contact)
+{
+	auto fields = strf("v=1:op=event:kind=%d:phase=4", contact.kind);
+	if (contact.sel == 0)
+		fields += strf(":device=%d:contact=%d:buttons=0:p=0", contact.device, contact.contact);
+	fields += strf(":x=%d:y=%d", contact.x, contact.y);
+	if (contact.participant)
+		fields += ":participant=" + std::to_string(contact.participant);
+	pty_fields(w, contact.sel == 0 ? "tablet-pointer" : "gesture", fields);
+	contact.used = 0;
+}
+
+static void pointer_as_mouse(dv_peer *, const silk_f &, dv_window *, int, int, unsigned, bool, unsigned, bool);
+static unsigned mouse_code(int,int);
+
+static void
+cancel_participant_contacts(dv_peer *p, uint64_t id)
+{
+	if (!p->session || !p->silk_hit) return;
+	for (auto &hit : *p->silk_hit) {
+		if (!hit.used || hit.participant != id) continue;
+		hit.used = 0;
+		auto *w = win_id(p->session, hit.window);
+		if (!w || hit.epoch != w->silk_epoch) continue;
+		if (hit.legacy && p->participants)
+			for (auto &[host,person] : *p->participants) if (person.id==id) {
+				silk_f f; f.person=&person;
+				pointer_as_mouse(p,f,w,hit.raw_x,hit.raw_y,mouse_code(hit.buttons ? hit.buttons : 1,0),false,0,true);
+				break;
+			}
+		if (w->silk_live)
+			for (auto &contact : *w->silk_live)
+				if (contact.used && contact.participant == id && contact.sel == hit.sel &&
+				    contact.kind == hit.kind && contact.device == hit.device && contact.contact == hit.contact)
+					cancel_live_contact(w, contact);
+		if (hit.sel == 0)
+			if (auto *st = ink_find(w, p, hit.device, hit.contact, id)) {
+				ink_withdraw(w, st);
+				ink_end(w, st);
+			}
+	}
+}
+
 void
 dv_silkie_cancel_window(struct dv_window *w)
 {
 	if (w == nullptr)
 		return;
 	ink_cancel_window(w);
-	if (w->silk_live != nullptr)
-		for (auto &L : *w->silk_live) {
-			if (!L.used)
-				continue;
-			if (L.sel == 0)
-				pty_fields(w, "tablet-pointer", strf(
-				    "v=1:op=event:kind=%d:phase=4:device=%d:contact=%d:x=%d:y=%d:buttons=0:p=0",
-				    L.kind, L.device, L.contact, L.x, L.y));
-			else
-				pty_fields(w, "gesture", strf(
-				    "v=1:op=event:kind=%d:phase=4:x=%d:y=%d",
-				    L.kind, L.x, L.y));
-			L.used = 0;
-		}
+	for (auto *p = dv_host_first_peer(); p; p = TAILQ_NEXT(p, entry))
+		if (p->participants)
+			for (auto &[id, person] : *p->participants)
+				if (person.window == w)
+					release_pad_buttons(person);
+	if (w->silk_live)
+		for (auto &contact : *w->silk_live)
+			if (contact.used)
+				cancel_live_contact(w, contact);
 	if (w->session != nullptr && w->session->silk_pad_win == w->id) {
 		pad_release(w->session, w);
 	}
 	w->silk_epoch++;
 }
+
+static void set_flow(dv_window *, unsigned);
 
 void
 dv_silkie_reset_pane(struct dv_window *w)
@@ -1997,7 +2349,13 @@ dv_silkie_reset_pane(struct dv_window *w)
 	if (w == nullptr)
 		return;
 	dv_silkie_cancel_window(w);
+	dv_access_forget(w);
 	sc = &w->screen;
+	set_flow(w, 0);
+	sc->reading = {};
+	sc->silk_participants = sc->silk_mouse = false;
+	sc->silk_actions = 0;
+	dv_strset(&sc->silk_selection, nullptr);
 	sc->silk_tablet = sc->silk_scroll = sc->silk_gesture = 0;
 	sc->silk_frame = sc->silk_latency = sc->silk_display = sc->silk_ink = 0;
 	sc->silk_frame_seq = 0;
@@ -2417,6 +2775,221 @@ label_ok(const struct silk_f *f)
 	return (1);
 }
 
+static constexpr const char *directions[] = {"right", "left", "down", "up"};
+static constexpr const char *successors[] = {"auto", "right", "left", "down", "up", "end", "relative", "absolute"};
+
+std::string
+dv_reading_fields(dv_reading_hint hint)
+{
+	std::string fields = std::string(":next=") + successors[hint.kind];
+	if (hint.kind >= 6) fields += strf(":next_x=%d:next_y=%d", hint.x, hint.y);
+	if (hint.line_break) fields += ":break=1";
+	return fields;
+}
+
+// The standalone terminal tests have no server or PTY to resize.
+__attribute__((weak)) void dv_flow_resize(dv_window *w) {
+	unsigned cols = w->lcols, rows = w->lrows;
+	if (w->screen.flow & 4) std::swap(cols, rows);
+	dv_screen_resize(&w->screen, cols, rows);
+}
+
+static void
+set_flow(dv_window *w, unsigned flow)
+{
+	if (w->screen.flow == flow) return;
+	dv_pointer_cancel(w);
+	dv_silkie_cancel_window(w);
+	if ((w->screen.flow ^ flow) & 4)
+		dv_screen_reflow(&w->screen,w->screen.rows,w->screen.cols);
+	w->screen.flow = flow;
+	if (w->screen.kpl) for (auto &[id,place] : *w->screen.kpl) place.gen = ++w->screen.kgen;
+	dv_flow_resize(w);
+	if (w->session) w->session->dirty = 1;
+}
+
+static void
+flow_program(dv_window *w, const silk_f &f, const char *op, long long id)
+{
+	auto &sc = w->screen;
+	if (!strcmp(op, "set")) {
+		const char *in = ffield(&f, "inline"), *line = ffield(&f, "line");
+		if (!in || !line) return;
+		unsigned a = 0, b = 0;
+		while (a < 4 && strcmp(in, directions[a])) ++a;
+		while (b < 4 && strcmp(line, directions[b])) ++b;
+		if (a == 4 || b == 4 || (a/2 == b/2)) return;
+		set_flow(w, (a >= 2 ? 4 : 0) | (a & 1) | ((b & 1) << 1));
+	} else if (!strcmp(op, "reading") || !strcmp(op, "link")) {
+		const char *next = ffield(&f, "next");
+		if (!next) return;
+		unsigned n = 0;
+		while (n < std::size(successors) && strcmp(next, successors[n])) ++n;
+		if (n == std::size(successors)) return;
+		long long x = 0, y = 0, sep = 0;
+		if (!ffield_int(&f, "break", 0, 1, &sep)) return;
+		if (n >= 6) {
+			int min = n == 7 ? 0 : INT_MIN;
+			if (!ffield(&f, "next_x") || !ffield(&f, "next_y") ||
+			    !ffield_int(&f, "next_x", min, INT_MAX, &x) || !ffield_int(&f, "next_y", min, INT_MAX, &y)) return;
+			if (n == 6) {
+				if (x == 1 && !y) n = 1;
+				else if (x == -1 && !y) n = 2;
+				else if (!x && y == 1) n = 3;
+				else if (!x && y == -1) n = 4;
+			}
+		}
+		dv_reading_hint hint{uint8_t(n), bool(sep), int(x), int(y)};
+		if (!strcmp(op, "reading")) sc.reading = hint;
+		else {
+			x = y = -1;
+			if (!ffield_int(&f, "x", 0, sc.cols-1, &x) || !ffield_int(&f, "y", 0, sc.rows-1, &y) || x < 0 || y < 0) return;
+			auto *cell = dv_screen_at(&sc, x, y);
+			if (!cell || !cell->ch) return;
+			cell->reading = hint;
+			if (w->session) w->session->dirty = 1;
+		}
+	} else if (strcmp(op, "query")) return;
+	if (id >= 0)
+		pty_fields(w, "flow", strf("v=1:op=state:id=%lld:inline=%s:line=%s", id,
+		    directions[(sc.flow & 4 ? 2 : 0) + (sc.flow & 1)],
+		    directions[(sc.flow & 4 ? 0 : 2) + ((sc.flow >> 1) & 1)]) + dv_reading_fields(sc.reading));
+}
+
+// The File and Edit menus belong to the focused window on each display.
+static constexpr const char *commands[] = {
+	"cut", "select-all", "find", "find-next", "find-previous", "find-selection",
+	"find-replace", "undo", "redo", "open", "save", "save-as", "print"
+};
+
+static bool
+command_group(size_t i, const char *selector)
+{
+	return (i < 2) == (strcmp(selector, "selection") == 0);
+}
+
+static std::string
+command_mode(const char *sel, unsigned mask)
+{
+	std::string fields = "v=1:op=mode";
+	for (size_t i = 0; i < std::size(commands); ++i)
+		if (command_group(i, sel))
+			fields += std::string(":") + commands[i] + "=" + (mask & (1u << i) ? "1" : "0");
+	return fields;
+}
+
+static void
+send_peer_fields(dv_peer *p, const char *sel, const std::string &fields)
+{
+	auto frame = strf("\033]777;%s;", sel) + fields + "\033\\";
+	dv_host_send_peer(p, frame.data(), frame.size());
+}
+
+static void
+sync_commands(dv_peer *p, const dv_window *w)
+{
+	std::string ext;
+	blob_get(p->silkie_blob, "ext", &ext);
+	unsigned mask = w ? w->screen.silk_actions : 0;
+	for (const char *sel : {"actions", "selection"}) {
+		unsigned group = !strcmp(sel, "selection") ? 3u : ~3u;
+		if (!ext_has(ext.c_str(), sel)) mask &= ~group;
+		if ((p->host_actions ^ mask) & group)
+			send_peer_fields(p, sel, command_mode(sel, mask));
+	}
+	p->host_actions = mask;
+	const char *text = w && ext_has(ext.c_str(), "selection") ? w->screen.silk_selection : nullptr;
+	if ((text || p->host_selection) && !(text && p->host_selection && !strcmp(text, p->host_selection))) {
+		send_peer_fields(p, "selection", text ? std::string("v=1:op=set:text=") + text : "v=1:op=clear");
+		dv_strset(&p->host_selection, text);
+	}
+}
+
+void
+dv_silkie_release_actions(dv_peer *p)
+{
+	dv_access_detach(p);
+	if (p->host_actions || p->host_selection) sync_commands(p, nullptr);
+}
+
+void
+dv_silkie_clear_selection(dv_window *w)
+{
+	if (w->screen.silk_selection) {
+		dv_strset(&w->screen.silk_selection, nullptr);
+		dv_silkie_push(w->session);
+	}
+}
+
+static bool
+valid_selection(std::string_view encoded)
+{
+	std::string text;
+	if (encoded.size() % 4 || !dv_text::b64_text(encoded, &text)) return false;
+	uint32_t cp;
+	for (size_t i = 0; i < text.size();)
+		if (!dv_text::utf8_next(text, &i, &cp)) return false;
+	return true;
+}
+
+static std::string
+cell_selection(dv_window *w, unsigned x, unsigned y, unsigned ex, unsigned ey)
+{
+	if (std::pair(y, x) > std::pair(ey, ex)) {
+		std::swap(y, ey);
+		std::swap(x, ex);
+	}
+	dv_buf text{};
+	for (unsigned row = y; row <= ey; ++row) {
+		unsigned left = row == y ? x : 0, right = row == ey ? ex + 1 : w->screen.cols;
+		dv_row_text(&text, w->screen.cells + size_t(row) * w->screen.cols + left, right - left);
+		if (row != ey) dv_buf_append(&text, "\n", 1);
+	}
+	auto encoded = text.len ? dv_text::b64_of({reinterpret_cast<char *>(text.data), text.len}) : "";
+	dv_buf_free(&text);
+	return encoded;
+}
+
+static void
+application_command(dv_window *w, const char *sel, const silk_f &f, const char *op)
+{
+	auto &sc = w->screen;
+	if (!strcmp(op, "mode")) {
+		unsigned mask = sc.silk_actions;
+		for (size_t i = 0; i < std::size(commands); ++i) {
+			if (!command_group(i, sel)) continue;
+			long long state = -1;
+			if (!ffield_int(&f, commands[i], 0, 1, &state)) return;
+			if (state == 0) mask &= ~(1u << i);
+			if (state == 1) mask |= 1u << i;
+		}
+		sc.silk_actions = mask;
+		pty_fields(w, sel, command_mode(sel, mask));
+	} else if (!strcmp(sel, "selection") && !strcmp(op, "clear")) {
+		if (w->session->sel_win == w->id) w->session->sel_done = w->session->sel_active = 0;
+		dv_strset(&sc.silk_selection, nullptr);
+	} else if (!strcmp(sel, "selection") && !strcmp(op, "set") && sc.alt_on) {
+		const char *text = ffield(&f, "text");
+		if (!text || !valid_selection(text)) return;
+		dv_strset(&sc.silk_selection, text);
+		if (w->session->sel_win == w->id)
+			w->session->sel_done = w->session->sel_active = 0;
+	} else if (!strcmp(sel, "selection") && !strcmp(op, "screen") && sc.alt_on) {
+		long long x = 0, y = 0, ex = 0, ey = 0;
+		if (!ffield_int(&f, "x", 1, sc.cols, &x) || !ffield_int(&f, "end_x", 1, sc.cols, &ex) ||
+		    !ffield_int(&f, "y", 1, sc.rows, &y) || !ffield_int(&f, "end_y", 1, sc.rows, &ey) ||
+		    !x || !y || !ex || !ey) return;
+		auto *s = w->session;
+		s->sel_win = w->id;
+		s->sel_ax = x-1; s->sel_ay = y-1; s->sel_cx = ex-1; s->sel_cy = ey-1;
+		s->sel_active = 0; s->sel_done = 1;
+		auto text = cell_selection(w, x-1, y-1, ex-1, ey-1);
+		dv_strset(&sc.silk_selection, text.c_str());
+	} else return;
+	w->session->dirty = 1;
+	dv_silkie_push(w->session);
+}
+
 int
 dv_silkie_program(struct dv_window *w, const char *body, size_t n)
 {
@@ -2436,6 +3009,23 @@ dv_silkie_program(struct dv_window *w, const char *body, size_t n)
 		return (1);
 	op = ffield(&f, "op");
 	(void)ffield_int(&f, "id", 0, 2147483647ll, &id);
+	if (!strcmp(sel, "caps") && !strcmp(op, "reset")) {
+		dv_silkie_reset_pane(w);
+		return 1;
+	}
+	if (!strcmp(sel, "speech") || !strcmp(sel, "a11y")) {
+		if (w->access || offered(w->session, sel)) dv_access_program(w, sel, wire_fields(f));
+		return 1;
+	}
+	if (!strcmp(sel, "flow")) { flow_program(w, f, op, id); return 1; }
+	if (!strcmp(sel, "actions") || !strcmp(sel, "selection")) {
+		if (offered(w->session, sel)) application_command(w, sel, f, op);
+		return 1;
+	}
+	if (strcmp(sel, participant_selector) == 0) {
+		participant_program(w, f, op, id);
+		return (1);
+	}
 	/*
 	 * Font selection is a text attribute, not a mode. It goes with the
 	 * cells whether or not a terminal is attached right now, and is
@@ -2470,9 +3060,7 @@ dv_silkie_program(struct dv_window *w, const char *body, size_t n)
 	if (have_mode && !ffield_int(&f, "mode", 0, 2147483647ll, &mode))
 		return (1);
 	if (strcmp(sel, "caps") == 0) {
-		if (strcmp(op, "reset") == 0)
-			dv_silkie_reset_pane(w);
-		else if (strcmp(op, "query") == 0 && id >= 0)
+		if (strcmp(op, "query") == 0 && id >= 0)
 			reply_query(w, sel, id);
 		return (1);
 	}
@@ -2774,8 +3362,10 @@ dv_silkie_push(struct dv_session *s)
 	}
 	for (struct dv_peer *q = dv_host_first_peer(); q != nullptr;
 	    q = TAILQ_NEXT(q, entry))
-		if (q->session == s)
+		if (q->session == s && q->display) {
+			sync_commands(q, s->desktop.focused);
 			ink_push_peer(q);
+		}
 }
 
 void
@@ -2859,10 +3449,7 @@ dv_silkie_gfx_ok(const struct dv_session *s, long f, int G, int medium)
 			return (0);
 	} else if (!stdf)
 		return (0);
-	if (medium == 'g') {
-		if (!csv_has(s->silk_media, "g"))
-			return (0);
-	} else if (!stdt)
+	if (!stdt)
 		return (0);
 	if (G != 0 && !s->silk_wg)
 		return (0);
@@ -2925,6 +3512,10 @@ local_xy(struct dv_peer *p, struct dv_window *w, int x, int y, int *ox, int *oy)
 	    w->geom.x + (framed ? 1 : 0), (int)w->ox, hcw, acw);
 	*oy = gp::window_coordinate(y, p->view.vy,
 	    w->geom.y + (framed ? 1 : 0), (int)w->oy, hch, ach);
+	auto [lx, ly] = dv_flow_logical(w->screen.flow, int64_t(w->lcols)*acw*gp::unit,
+	    int64_t(w->lrows)*ach*gp::unit, *ox, *oy);
+	*ox = std::clamp<int64_t>(lx, -1073741823, 1073741823);
+	*oy = std::clamp<int64_t>(ly, -1073741823, 1073741823);
 }
 
 static void
@@ -2938,12 +3529,12 @@ desk_of(struct dv_peer *p, int x, int y, int *cx, int *cy)
 }
 
 static struct dv_silk_hit *
-hit_of(struct dv_peer *p, int sel, int dev, int contact, int kind)
+hit_of(struct dv_peer *p, int sel, int dev, int contact, int kind, uint64_t participant)
 {
 	if (p->silk_hit == nullptr)
 		return (nullptr);
 	for (auto &h : *p->silk_hit)
-		if (h.used && h.sel == sel && h.device == dev &&
+		if (h.used && h.participant == participant && h.sel == sel && h.device == dev &&
 		    h.contact == contact && (kind < 0 || h.kind == kind))
 			return (&h);
 	return (nullptr);
@@ -2987,12 +3578,12 @@ emit_fields(struct dv_window *w, const char *sel, const struct silk_f *f,
 }
 
 static void
-send_desc(struct dv_peer *p, struct dv_window *w, int dev, int allow_hw)
+send_desc(struct dv_peer *p, struct dv_window *w, int dev, int allow_hw, uint64_t participant)
 {
 	if (p->silk_desc == nullptr)
 		return;
 	for (const auto &d : *p->silk_desc) {
-		if (d.device != dev)
+		if (d.device != dev || d.participant != participant)
 			continue;
 		if (allow_hw)
 			pty_fields(w, "tablet-pointer", d.fields);
@@ -3014,7 +3605,7 @@ store_desc(struct dv_peer *p, const struct silk_f *f, int dev, int kind)
 	if (p->silk_desc == nullptr)
 		p->silk_desc = new std::vector<struct dv_silk_desc>;
 	for (auto &e : *p->silk_desc)
-		if (e.device == dev) {
+		if (e.device == dev && e.participant == (f->person ? f->person->id : 0)) {
 			d = &e;
 			break;
 		}
@@ -3022,6 +3613,7 @@ store_desc(struct dv_peer *p, const struct silk_f *f, int dev, int kind)
 		d = &p->silk_desc->emplace_back();
 	d->device = dev;
 	d->kind = kind;
+	d->participant = f->person ? f->person->id : 0;
 	d->fields = fields_join(f);
 }
 
@@ -3057,6 +3649,23 @@ inject_at(struct dv_peer *p, int x, int y, unsigned code, int press)
 	dv_mouse_inject(p, (unsigned)vx, (unsigned)vy, code, press);
 }
 
+// A tablet has its own contact capture. Converting its events to mouse
+// reports must preserve that target even if another device has a drag.
+static void
+pointer_as_mouse(dv_peer *p, const silk_f &f, dv_window *target, int x, int y,
+    unsigned code, bool press, unsigned buttons, bool captured)
+{
+	if (!f.person) { inject_at(p,x,y,code,press); return; }
+	if (!target) return;
+	dv_participant contact{};
+	contact.id = f.person->id;
+	if (captured) {
+		contact.capture = target;
+		contact.capture_content = true;
+	}
+	participant_mouse(p,contact,gp::cell_at(x,1),gp::cell_at(y,1),code,press,buttons,1);
+}
+
 static int
 kind_bit(int kind)
 {
@@ -3074,9 +3683,9 @@ kind_bit(int kind)
 /* Where the program is told a report is: on a stroke, by the terminal's ink. */
 static void
 ink_report(struct dv_peer *p, struct dv_window *w, int dev, int contact, int tx,
-    int ty, int *rx, int *ry)
+    int ty, int *rx, int *ry, uint64_t participant)
 {
-	auto	*st = ink_find(w, p, dev, contact);
+	auto	*st = ink_find(w, p, dev, contact, participant);
 
 	*rx = tx;
 	*ry = ty;
@@ -3087,6 +3696,7 @@ ink_report(struct dv_peer *p, struct dv_window *w, int dev, int contact, int tx,
 static void
 tablet_event(struct dv_peer *p, struct silk_f *f)
 {
+	uint64_t participant = f->person ? f->person->id : 0;
 	struct dv_session	*s = p->session;
 	long long		 kind = 0, phase = 0, dev = 0, contact = 0;
 	long long		 x = 0, y = 0, src = 0, conf = 1, buttons = 0;
@@ -3114,18 +3724,26 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 	(void)ffield_int(f, "tool", 0, 2147483647ll, &tool);
 	desk_of(p, (int)x, (int)y, &dx, &dy);
 	bit = kind_bit((int)kind);
-	hit = hit_of(p, 0, (int)dev, (int)contact, (int)kind);
+	hit = hit_of(p, 0, (int)dev, (int)contact, (int)kind, participant);
 
 	if (kind == 3) {
-		struct dv_window	*fw = s->desktop.focused;
+		struct dv_window	*fw = f->person ? f->person->window : s->desktop.focused;
 		long long		 button = -1, state = -1;
 
 		if (fw == nullptr || (fw->screen.silk_tablet & 4) == 0)
 			return;
 		(void)ffield_int(f, "button", 0, 2147483647ll, &button);
 		(void)ffield_int(f, "state", 0, 64, &state);
-		send_desc(p, fw, (int)dev, (fw->screen.silk_tablet & 8) != 0);
+		send_desc(p, fw, (int)dev, (fw->screen.silk_tablet & 8) != 0, participant);
 		emit_fields(fw, "tablet-pointer", f, 0, 0, 0, 0);
+		if (f->person) {
+			auto key = std::pair(int(dev), int(button));
+			if (button >= 0 && state == 1)
+				f->person->pad_buttons[key] = true;
+			else if (button >= 0 && state == 0)
+				f->person->pad_buttons.erase(key);
+			return;
+		}
 		if (s->silk_pad_btn == nullptr)
 			s->silk_pad_btn = new std::vector<int>;
 		if (button >= 0 && state == 1) {
@@ -3146,7 +3764,7 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 				ink_hover(p, w, tx, ty);
 		} else {
 			if (have_xy)
-				inject_at(p, (int)x, (int)y, mouse_code(0, 1), 1);
+				pointer_as_mouse(p,*f,w,x,y,mouse_code(0,1),true,0,false);
 			if (kind == 1)
 				ink_hover(p, nullptr, 0, 0);
 		}
@@ -3169,8 +3787,8 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 		}
 		if (hit != nullptr)
 			hit->used = 0;
-		live_drop(w, 0, (int)dev, (int)contact);
-		if (auto *st = ink_find(w, p, (int)dev, (int)contact))
+		live_drop(w, 0, (int)kind, (int)dev, (int)contact, participant);
+		if (auto *st = ink_find(w, p, (int)dev, (int)contact, participant))
 			ink_finish(w, st);
 		if (kind == 1)
 			ink_hover(p, nullptr, 0, 0);
@@ -3185,15 +3803,15 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 
 	if (hit == nullptr && (phase == 1 || kind == 4)) {
 		if (src == 1) {
-			w = win_id(s, s->hover_win);
-			if (w == nullptr)
+			w = f->person ? f->person->window : win_id(s, s->hover_win);
+			if (w == nullptr && !f->person)
 				w = s->desktop.focused;
 		} else
 			w = silk_at(s, dx, dy);
 		if (kind == 4) {
 			if (w == nullptr && p->silk_hit != nullptr)
 				for (const auto &h : *p->silk_hit)
-					if (h.used && h.sel == 0 && h.tool == (int)tool) {
+					if (h.used && h.sel == 0 && h.participant == participant && h.tool == (int)tool) {
 						w = win_id(s, h.window);
 						if (w != nullptr)
 							break;
@@ -3224,6 +3842,8 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 	}
 
 	if (phase == 1 && hit == nullptr && w != nullptr) {
+		if (f->person && f->person->joined && src != 1 && conf)
+			participant_focus(*f->person, w);
 		int	legacy = (w->screen.silk_tablet & bit) == 0;
 		int	hide = !legacy && conf == 0 && (w->screen.silk_tablet & 64) == 0;
 
@@ -3232,6 +3852,7 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 			return;
 		memset(hit, 0, sizeof *hit);
 		hit->used = 1;
+		hit->participant = participant;
 		hit->sel = 0;
 		hit->kind = (int)kind;
 		hit->device = (int)dev;
@@ -3245,21 +3866,22 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 		hit->tool = (int)tool;
 		hit->reported = 0;
 		if (legacy) {
-			inject_at(p, (int)x, (int)y, mouse_code((int)buttons, 0), 1);
+			hit->raw_x = x; hit->raw_y = y;
+			pointer_as_mouse(p,*f,w,x,y,mouse_code(buttons ? buttons : 1,0),true,buttons ? buttons : 1,false);
 			return;
 		}
 		if (hide)
 			return;
 		if (!hit->described) {
-			send_desc(p, w, (int)dev, (w->screen.silk_tablet & 8) != 0);
+			send_desc(p, w, (int)dev, (w->screen.silk_tablet & 8) != 0, participant);
 			hit->described = 1;
 		}
 		local_xy(p, w, (int)x, (int)y, &tx, &ty);
-		ink_report(p, w, (int)dev, (int)contact, tx, ty, &rx, &ry);
+		ink_report(p, w, (int)dev, (int)contact, tx, ty, &rx, &ry, participant);
 		emit_fields(w, "tablet-pointer", f, rx, ry, src != 1, 0);
 		hit->reported = 1;
 		live_add(w, 0, (int)kind, (int)dev, (int)contact, tx, ty,
-		    (int)buttons, (int)tool);
+		    (int)buttons, (int)tool, participant);
 		return;
 	}
 
@@ -3269,7 +3891,9 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 		int	motion = phase == 2 || phase == 6;
 		int	press = phase == 1 || phase == 2 || phase == 6;
 
-		inject_at(p, (int)x, (int)y, mouse_code((int)buttons, motion), press);
+		hit->raw_x = x; hit->raw_y = y;
+		pointer_as_mouse(p,*f,w,x,y,mouse_code(press ? (buttons ? buttons : 1) : hit->buttons,motion),press,
+		    press ? unsigned(buttons ? buttons : 1) : 0,true);
 		if (phase == 3 || phase == 4)
 			hit->used = 0;
 		return;
@@ -3281,10 +3905,10 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 			snprintf(fields, sizeof fields,
 			    "v=1:op=event:kind=%lld:phase=4:device=%lld:contact=%lld:buttons=0:p=0",
 			    kind, dev, contact);
-			pty_fields(w, "tablet-pointer", fields);
-			live_drop(w, 0, (int)dev, (int)contact);
+			pty_fields(w, "tablet-pointer", std::string(fields) + (participant ? ":participant=" + std::to_string(participant) : ""));
+			live_drop(w, 0, (int)kind, (int)dev, (int)contact, participant);
 			hit->reported = 0;
-			if (auto *st = ink_find(w, p, (int)dev, (int)contact)) {
+			if (auto *st = ink_find(w, p, (int)dev, (int)contact, participant)) {
 				ink_withdraw(w, st);
 				ink_end(w, st);
 			}
@@ -3300,27 +3924,27 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 			if (strcmp(f->key[i], "phase") == 0)
 				f->val[i] = const_cast<char *>("1");
 		if (!hit->described) {
-			send_desc(p, w, (int)dev, (w->screen.silk_tablet & 8) != 0);
+			send_desc(p, w, (int)dev, (w->screen.silk_tablet & 8) != 0, participant);
 			hit->described = 1;
 		}
 		emit_fields(w, "tablet-pointer", f, tx, ty, src != 1, 0);
 		hit->reported = 1;
 		live_add(w, 0, (int)kind, (int)dev, (int)contact, tx, ty,
-		    (int)buttons, (int)tool);
+		    (int)buttons, (int)tool, participant);
 		return;
 	}
 	if (phase == 6 && !hit->reported)
 		return;
 	local_xy(p, w, (int)x, (int)y, &tx, &ty);
-	ink_report(p, w, (int)dev, (int)contact, tx, ty, &rx, &ry);
+	ink_report(p, w, (int)dev, (int)contact, tx, ty, &rx, &ry, participant);
 	if (src == 1)
 		emit_fields(w, "tablet-pointer", f, 0, 0, 0, 0);
 	else
 		emit_fields(w, "tablet-pointer", f, rx, ry, 1, 0);
 	if (hit->reported)
 		live_add(w, 0, (int)kind, (int)dev, (int)contact, tx, ty,
-		    (int)buttons, (int)tool);
-	if (auto *st = ink_find(w, p, (int)dev, (int)contact)) {
+		    (int)buttons, (int)tool, participant);
+	if (auto *st = ink_find(w, p, (int)dev, (int)contact, participant)) {
 		if (phase == 4) {
 			if (st->began)
 				dv_kitty_ink_record(w, st, strf("x id=%u", st->id));
@@ -3333,7 +3957,7 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 		}
 	}
 	if (phase == 3 || phase == 4) {
-		live_drop(w, 0, (int)dev, (int)contact);
+		live_drop(w, 0, (int)kind, (int)dev, (int)contact, participant);
 		hit->used = 0;
 	}
 }
@@ -3341,6 +3965,7 @@ tablet_event(struct dv_peer *p, struct silk_f *f)
 static void
 gesture_event(struct dv_peer *p, struct silk_f *f)
 {
+	uint64_t participant = f->person ? f->person->id : 0;
 	struct dv_session	*s = p->session;
 	long long		 kind = 0, phase = 0, x = 0, y = 0;
 	int			 dx, dy, tx, ty, bit;
@@ -3354,20 +3979,21 @@ gesture_event(struct dv_peer *p, struct silk_f *f)
 	(void)ffield_int(f, "y", -1073741823ll, 1073741823ll, &y);
 	bit = kind == 5 ? 2 : 1;
 	desk_of(p, (int)x, (int)y, &dx, &dy);
-	hit = hit_of(p, 1, 0, 0, (int)kind);
+	hit = hit_of(p, 1, 0, 0, (int)kind, participant);
 	if (phase == 1 || hit == nullptr) {
 		w = silk_at(s, dx, dy);
 		if (w == nullptr || (w->screen.silk_gesture & bit) == 0)
 			return;
 		if (phase != 1)
 			return;
-		hit = hit_of(p, 1, 0, 0, (int)kind);
+		hit = hit_of(p, 1, 0, 0, (int)kind, participant);
 		if (hit == nullptr)
 			hit = hit_new(p);
 		if (hit == nullptr)
 			return;
 		memset(hit, 0, sizeof *hit);
 		hit->used = 1;
+		hit->participant = participant;
 		hit->sel = 1;
 		hit->kind = (int)kind;
 		hit->window = w->id;
@@ -3382,9 +4008,9 @@ gesture_event(struct dv_peer *p, struct silk_f *f)
 	local_xy(p, w, (int)x, (int)y, &tx, &ty);
 	emit_fields(w, "gesture", f, tx, ty, 1, 0);
 	if (phase == 1)
-		live_add(w, 1, (int)kind, 0, 0, tx, ty, 0, 0);
+		live_add(w, 1, (int)kind, 0, 0, tx, ty, 0, 0, participant);
 	if (phase == 3 || phase == 4) {
-		live_drop(w, 1, 0, 0);
+		live_drop(w, 1, (int)kind, 0, 0, participant);
 		hit->used = 0;
 	}
 }
@@ -3415,14 +4041,15 @@ scroll_event(struct dv_peer *p, struct silk_f *f)
 
 		if (step < 1)
 			step = 1;
-		p->silk_scroll_resid += (int)dy;
-		while (p->silk_scroll_resid >= step) {
-			inject_at(p, (int)x, (int)y, 65, 1);
-			p->silk_scroll_resid -= step;
+		auto &residual = f->person ? f->person->scroll_resid : p->silk_scroll_resid;
+		residual += dy;
+		while (residual >= step) {
+			pointer_as_mouse(p,*f,w,x,y,65,true,0,false);
+			residual -= step;
 		}
-		while (p->silk_scroll_resid <= -step) {
-			inject_at(p, (int)x, (int)y, 64, 1);
-			p->silk_scroll_resid += step;
+		while (residual <= -step) {
+			pointer_as_mouse(p,*f,w,x,y,64,true,0,false);
+			residual += step;
 		}
 	}
 }
@@ -3558,19 +4185,60 @@ dv_silkie_from_host(struct dv_peer *p, const char *body, size_t n)
 		return (1);
 	op = ffield(&f, "op");
 	(void)ffield_int(&f, "id", 0, 2147483647ll, &id);
+	if (!strcmp(sel, "speech") || !strcmp(sel, "a11y")) {
+		if (p->display) dv_access_reply(p, sel, wire_fields(f));
+		return 1;
+	}
 	if (op != nullptr && strcmp(op, "cap") == 0 && strcmp(sel, "ink") == 0 &&
 	    id >= Q_INK_SYNC) {
 		ink_synced(p, id);
 		return (1);
 	}
 	if (op != nullptr && strcmp(op, "cap") == 0 && id >= Q_CAPS && id <= Q_LAST) {
-		absorb_reply(p, sel, &f);
+		if (strcmp(sel, participant_selector) == 0) {
+			if (id != Q_PARTICIPANTS)
+				return (1);
+			long long caps = 0;
+			if (ffield_int(&f, "caps", 0, 1, &caps))
+				blob_set(&p->silkie_blob, sel, caps ? "1" : "0");
+			blob_set(&p->silkie_blob, "participant-mouse", ffield(&f, "mouse"));
+			if (!caps)
+				dv_participants_detach(p);
+		} else
+			absorb_reply(p, sel, &f);
 		if (p->session != nullptr)
 			dv_silkie_peers_changed(p->session);
 		return (1);
 	}
 	if (p->session == nullptr)
 		return (1);
+	if (!strcmp(sel, "actions") || !strcmp(sel, "selection")) {
+		auto *w = p->session->desktop.focused;
+		const char *action = ffield(&f, "action");
+		long long timestamp = -1;
+		if (!p->display || !w || !action || strcmp(op, "event") ||
+		    !ffield_int(&f, "t", 0, LLONG_MAX, &timestamp) || timestamp < 0) return 1;
+		for (size_t i = 0; i < std::size(commands); ++i)
+			if (command_group(i, sel) && !strcmp(action, commands[i]) && (w->screen.silk_actions & (1u << i)))
+				pty_fields(w, sel, strf("v=1:op=event:action=%s:t=%lld", action, timestamp));
+		return 1;
+	}
+	if (strcmp(sel, participant_selector) == 0) {
+		participant_input(p, f, op);
+		return (1);
+	}
+	std::string mapped;
+	if ((!strcmp(sel, "tablet-pointer") || !strcmp(sel, "gesture") || !strcmp(sel, "scroll"))
+	    && ffield(&f, "participant")) {
+		uint64_t id;
+		if (!p->display || !participant_id(&f, id))
+			return 1;
+		f.person = &participant_for(p, id);
+		mapped = std::to_string(f.person->id);
+		for (int i = 0; i < f.n; ++i)
+			if (!strcmp(f.key[i], "participant"))
+				f.val[i] = mapped.data();
+	}
 	if (strcmp(sel, "tablet-pointer") == 0) {
 		if (strcmp(op, "device") == 0) {
 			long long	dev = 0, kind = 0;

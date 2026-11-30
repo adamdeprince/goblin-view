@@ -16,6 +16,9 @@ class OdinSeat < Formula
   # Text in vector scenes drawn for a terminal that cannot draw them is
   # shaped by HarfBuzz.
   depends_on "harfbuzz"
+  depends_on "librsvg"
+  depends_on "json-c"
+  uses_from_macos "expat"
   uses_from_macos "zlib"
 
   # The unit tests open Unix sockets and POSIX shared memory on this machine

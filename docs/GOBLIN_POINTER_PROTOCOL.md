@@ -35,6 +35,9 @@ Applications must disable it on exit, suspend and error, and re-enable after
 resume. Multiplexers retain it with terminal state, restore it on reconnect,
 and disable it when detaching. A mode change cancels active contacts.
 
+A window that subscribes to Silkie keyboard participants can also receive the
+optional participant field on its Goblin pointer events.
+
 An input report looks like this (one physical line):
 
 ```
@@ -45,6 +48,7 @@ ESC ] 777;goblin-pointer;v=1:op=event:kind=1:phase=1:device=2:contact=0:x=25600:
 | --- | --- |
 | `kind` | 1 pen, 2 finger, 3 gesture |
 | `phase` | 0 hover, 1 down/begin, 2 move/update, 3 up/end, 4 cancel |
+| `participant` | Optional nonzero unsigned 64-bit keyboard participant ID for a paired input source |
 | `device,contact` | Nonnegative 31-bit IDs, stable for the contact lifetime; pen contact is normally 0 |
 | `x,y` | Signed **zero-based 1/256 pixel** position relative to the terminal content origin; range ±1073741823 |
 | `buttons` | Held buttons: tip/left=1, barrel/right=2, middle=4, back=8, forward=16 |

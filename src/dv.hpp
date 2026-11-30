@@ -15,6 +15,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include "flow.hpp"
 #include <sys/types.h>
 #include <sys/queue.h>
 
@@ -36,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -54,7 +56,7 @@
  *   6: cell font styles, unbounded Silkie capabilities, host graphics replies.
  *   7: split-window, kill-window and their menu actions.
  */
-#define DV_PROTOCOL 8 /* terminal agent messages and fragment reassembly */
+#define DV_PROTOCOL 9 /* per-session tmux mode request */
 
 #define DV_MIN_INNER_COLS 1
 #define DV_MIN_INNER_ROWS 1
@@ -234,6 +236,7 @@ struct dv_kimage {
 	 */
 	const struct dv_palette *pal;
 	uint64_t	 pal_stamp;
+	struct dv_svg *svg;
 	struct dv_vscene *vscene;	/* f=200: the records, keyed by element id */
 	struct dv_kpacks *packs;	/* re-packed per client display, by profile */
 	unsigned	 gen;		/* bumped by each completed transmission */
@@ -294,6 +297,23 @@ struct dv_kplace {
 	uint32_t	 depth;		/* the pen's stereo depth when placed */
 	unsigned	 gen;		/* bumped when pixels or geometry change */
 };
+
+// Convert the placement's logical footprint to an upright desktop rectangle.
+inline dv_kplace
+dv_physical_placement(const dv_kplace &p, unsigned flow, unsigned width, unsigned height)
+{
+	if (!flow) return p;
+	dv_kplace result = p;
+	auto a = dv_flow_physical(flow,width,height,p.col,p.row);
+	auto b = dv_flow_physical(flow,width,height,int64_t(p.col)+p.cols-1,int64_t(p.row)+p.rows-1);
+	result.col = std::min(a.first,b.first);
+	result.row = std::min(a.second,b.second);
+	if (flow & 4) {
+		std::swap(result.rows,result.cols);
+		std::swap(result.want_c,result.want_r);
+	}
+	return result;
+}
 
 /*
  * A kitty image is drawn as ordinary grid cells: each cell holds the
@@ -465,6 +485,7 @@ struct dv_palette {
 
 /* ch == 0 marks the second cell of a wide glyph. */
 struct dv_cell {
+	bool operator==(const dv_cell &) const = default;
 	uint32_t	 ch;
 	uint32_t	 fg;
 	uint32_t	 bg;
@@ -482,6 +503,9 @@ struct dv_cell {
 	uint32_t	 fg_x, bg_x, u_x;
 	uint32_t	 font;		/* Silkie font style, 0 = the configured face */
 	uint32_t	 depth;		/* Silkie stereo depth, 0 = the terminal plane */
+	dv_reading_hint reading;
+	uint8_t wrap_after; // 1 soft wrap, 2 wrap before a wide glyph
+	bool narrow; // compositor fits an upright wide glyph on a vertical writing axis
 	uint8_t		 focus;		/* compositor: painted from the focused window */
 };
 
@@ -533,6 +557,7 @@ struct dv_cursor_save {
 
 /* One Silkie contact this window has been told about. */
 struct dv_silk_live {
+	uint64_t participant;
 	int		 used;
 	int		 sel;		/* 0 tablet, 1 gesture */
 	int		 kind;
@@ -550,6 +575,7 @@ struct dv_silk_live {
  */
 struct dv_silk_stroke {
 	const struct dv_peer *peer;	/* whose pen */
+	uint64_t	 participant = 0;
 	int		 device = 0;
 	int		 contact = 0;
 	int		 own = 1;	/* that terminal is drawing it: not told */
@@ -599,6 +625,8 @@ struct dv_silk_ink {
 
 /* A stroke or gesture captured on a display peer. */
 struct dv_silk_hit {
+	int raw_x, raw_y; // Last legacy contact location for a synthetic release.
+	uint64_t participant;
 	int		 used;
 	int		 sel;
 	int		 kind;
@@ -616,6 +644,7 @@ struct dv_silk_hit {
 };
 
 struct dv_silk_desc {
+	uint64_t participant;
 	int		 device;
 	int		 kind;
 	std::string	 fields;
@@ -639,6 +668,7 @@ struct dv_screen {
 	int		 insert;	/* IRM */
 	int		 mouse;		/* 0 off, 1000 click, 1002 drag, 1003 any */
 	int		 alt_scroll;	/* DECSET 1007: wheel -> arrows on the alt screen */
+	bool inband_resize;
 	int		 focus_report;	/* DECSET 1004 */
 	int		 bracketed;	/* DECSET 2004: app wraps pastes in ESC[200~/201~ */
 	int		 sync;		/* DECSET 2026: an update is under way, not to be shown yet */
@@ -666,6 +696,11 @@ struct dv_screen {
 	uint32_t	 font;		/* pen: Silkie font style */
 	uint32_t	 depth;		/* pen: Silkie stereo depth */
 	/* Per-pane Silkie modes. The host is the union, pushed when it changes. */
+	unsigned char flow;
+	dv_reading_hint reading;
+	bool		 silk_participants, silk_mouse;
+	unsigned		 silk_actions;
+	char		*silk_selection; /* published UTF-8 text in base64 */
 	int		 silk_tablet, silk_scroll, silk_gesture;
 	int		 silk_frame, silk_latency, silk_display, silk_ink;
 	unsigned	 silk_frame_seq;
@@ -761,6 +796,7 @@ struct dv_screen {
 #define DV_FMT_G16	(1 << 11)	/* f=316, 16-bit gray */
 #define DV_FMT_10A2	(1 << 12)	/* f=632, RGB10A2 */
 #define DV_FMT_16A	(1 << 13)	/* f=664, 16-bit RGBA */
+#define DV_FMT_SVG	(1 << 15)	/* f=201 */
 #define DV_FMT_E	(1 << 14)	/* the E key */
 
 /* What one display client last saw: the compositor diffs against it. */
@@ -777,6 +813,7 @@ struct dv_view {
 	int		 font;		/* this client's host listed font.1 */
 	int		 depth;		/* this client's host listed depth.1 */
 	int		 deep;		/* and deep in its sgr list: SGR 38:0 colours */
+	bool		 flow;
 	int		 packed;	/* DV_FMT_*: the formats beyond f=24/32/100 it listed */
 	/* Its display, from the terminal's display reply. */
 	int		 disp_color;	/* 0 rgb or unknown, 1 gray, 2 mono */
@@ -825,10 +862,13 @@ struct dv_view {
 #define DV_IN_POSITION		4
 #define DV_IN_SPLIT		5
 #define DV_IN_TILE		7	/* menu L: a letter picks the layout */
+#define DV_IN_JOIN		8
 
-/* session.drag modes (not input_mode): forward to app, or text-select. */
+/* session.drag modes in addition to DV_IN_MOVE and DV_IN_RESIZE. */
 #define DV_DRAG_FORWARD		5
 #define DV_DRAG_SELECT		6
+#define DV_DRAG_PANE		7
+#define DV_DRAG_DIVIDER		8
 
 struct dv_conn {
 	int		 fd;
@@ -840,10 +880,13 @@ struct dv_window;
 struct dv_session;
 struct dv_peer;
 struct dv_server;
+struct dv_tab;
+struct dv_pane;
 
 struct dv_pstatus;			/* OSC 7501 records (src/pstatus.cc) */
 
 struct dv_window {
+	struct dv_access_window *access;
 	char *notification_pending;
 	struct dv_pstatus	*pstatus;	/* its program's status records, or null */
 	int focus_state;
@@ -878,8 +921,7 @@ struct dv_window {
 	long long		 sync_since;	/* when its update under way was first seen, ms; 0 none */
 	pid_t			 pid;
 	unsigned pointer_epoch;
-	int npointer;
-	goblin::pointer::Message pointer_active[32];
+	std::vector<goblin::pointer::Message> *pointer_active;
 	std::vector<struct dv_silk_live> *silk_live;	/* grown with the contacts */
 	std::vector<struct dv_silk_stroke> *silk_strokes;
 	unsigned		 silk_epoch;
@@ -906,14 +948,34 @@ struct dv_window {
 	int			 dnd_accept;	/* OSC 72 t=a: the program takes drops */
 	char			 dnd_types[256];	/* ...of these MIME types */
 	int			 pipe_fd;	/* pipe-window: raw output copied here, or -1 */
-	char			 cmdv[1024];	/* the program's argv, NUL-separated; empty = the shell */
-	unsigned		 cmdv_len;
+	struct dv_buf		 cmdv;		/* program argv, NUL-separated */
 	int			 resize_req;	/* program asked to resize (CSI 8 t) */
 	unsigned		 req_cols;	/* to this content size (0 = max) */
 	unsigned		 req_rows;
 	struct dv_screen	 screen;
 	struct dv_session	*session;
+	struct dv_tab		*tab;
+	struct dv_pane		*pane;
 	TAILQ_ENTRY(dv_window)	 entry;
+};
+
+/* Each window has a tree of one or more terminal panes. Rectangles are
+ * outer cell bounds, including native pane frames where enabled. */
+struct dv_pane {
+	dv_window	*window;
+	dv_pane		*parent, *first, *second;
+	dv_geom		 rect;
+	uint64_t	 min_cols, min_rows;
+	unsigned	 split_first, split_extent;
+	bool		 below;
+};
+
+struct dv_tab {
+	unsigned	 index;
+	dv_pane		*root;
+	dv_window	*active;
+	dv_geom		 floating;
+	bool		 framed, hidden;
 };
 
 struct dv_desktop {
@@ -935,11 +997,20 @@ struct dv_session {
 	int host_unfocused;
 	char			 name[64];
 	struct dv_desktop	 desktop;
+	std::map<unsigned, dv_tab> *tabs;
+	bool			 tmux, destroying;
+	unsigned		 join_source;
+	bool			 join_below;
+	const char		*layout_notice;
+	dv_tab			*previous_tab;
+	std::vector<struct dv_pane *> *dividers;
 	int			 input_mode;
 	int			 menu_open;
 	int			 quit_confirm;
 	unsigned		 kill_confirm;	/* target window id, 0 when no question */
+	bool			 close_confirm, close_tab_confirm;
 	int			 help_open;	/* the ? help box */
+	size_t			 help_top;
 	/* A file transfer asking the user's yes or no (src/xfer.cc). */
 	int			 xfer_prompt;
 	unsigned		 xfer_prompt_win;
@@ -1031,6 +1102,9 @@ struct dv_session {
 	int			 silk_gesture_caps, silk_haptic_caps, silk_ink_caps;
 	int			 silk_latency_caps, silk_latency_input, silk_latency_repaint;
 	int			 silk_scroll_caps, silk_tablet_caps;
+	uint64_t		 next_participant;
+	bool			 participant_mouse;
+	uint64_t		 participant_drag;
 	int			 silk_any;
 	int			 silk_wg;	/* a graphics peer takes a gamut (G=); the rest get sRGB */
 	/* A terminal attached draws vector scenes itself, and so answers the
@@ -1042,10 +1116,14 @@ struct dv_session {
 	std::vector<int>	*silk_pad_btn;	/* the pad's keys that are down */
 	unsigned		 silk_pad_win;
 	std::vector<struct dv_vreq> *vreqs;	/* vector requests the host owes */
-	int			 drag;		/* 0 none, DV_IN_MOVE, DV_IN_RESIZE, 3 forward */
+	int			 drag;
 	unsigned		 drag_win;	/* window id being dragged */
 	int			 grab_dx;	/* press offset into the window */
 	int			 grab_dy;
+	dv_peer			*drag_peer;
+	dv_pane			*drag_divider;
+	dv_geom			 pane_drop_edge;
+	const char		*pane_drop_label;
 	struct dv_geom		 mode_saved;
 	TAILQ_ENTRY(dv_session)	 entry;
 };
@@ -1056,7 +1134,23 @@ struct dv_pointer_capture {
     unsigned epoch;
     goblin::pointer::Message event;
 };
+struct dv_participant {
+	uint64_t id;	/* unique across the displays attached to a session */
+	dv_window *window;
+	bool joined, capture_content;
+	dv_window *capture;
+	unsigned buttons;
+	int px, py;
+	long long scroll_resid;
+	std::map<std::pair<int, int>, bool> pad_buttons;
+	// An empty release marks a held key suppressed after moving between windows.
+	std::map<std::pair<int, unsigned>, std::string> held_keys;
+};
+
 struct dv_peer {
+	struct dv_access_peer *access;
+	std::map<uint64_t, dv_participant> *participants;
+	bool participant_reports;
     struct dv_buf agent_input;
 	int			 fd;
 	int			 pfd_slot;	/* its entry in this pass's poll list */
@@ -1064,9 +1158,11 @@ struct dv_peer {
 	struct dv_conn		 conn;
 	int			 identified;
 	int			 pointer_caps;
-	dv_pointer_capture pointer_contacts[32];
-    int pointer_device_count, pointer_host_device[64], pointer_app_device[64];
+	std::vector<dv_pointer_capture> *pointer_contacts;
+	std::map<std::pair<uint64_t, int>, int> *pointer_devices;
 	int			 display;
+	bool			 tmux_requested, tmux_prefix;
+	std::unordered_set<unsigned> *tmux_keys;
 	int host_unfocused;
 	struct dv_size		 tty;
 	char			 term[64];
@@ -1077,10 +1173,12 @@ struct dv_peer {
 	struct dv_session	*session;
 	struct dv_view		 view;
 	char			*silkie_blob;
+	unsigned		 host_actions;
+	char			*host_selection;
 	std::vector<struct dv_silk_hit> *silk_hit;
 	std::vector<struct dv_silk_desc> *silk_desc;
 	struct dv_silk_ink	*silk_ink;
-	int			 silk_scroll_resid;
+	long long		 silk_scroll_resid;
 	TAILQ_ENTRY(dv_peer)	 entry;
 };
 
@@ -1098,6 +1196,7 @@ extern int		 dv_verbose;
 extern int		 dv_debug;
 extern int		 dv_mono;	/* client: -m / $ODIN_SEAT_MONO, black and white */
 extern float		 dv_focus_px;	/* client: --3d-focus, reference pixels nearer */
+extern bool		 dv_tmux_start;
 uint32_t	 dv_index_rgb(unsigned);	/* the default RGB of a palette index */
 
 void		*xmalloc(size_t);
@@ -1377,8 +1476,9 @@ const struct dv_menu_item *dv_menu_items(unsigned *n);
 unsigned	 dv_menu_height(void);
 int		 dv_menu_box_fits(unsigned cols, unsigned rows);
 void		 dv_menu_paint(struct dv_cell *desk, unsigned cols,
-		    unsigned rows);
-void		 dv_help_paint(struct dv_cell *desk, unsigned cols, unsigned rows);
+		    unsigned rows, bool tmux = false);
+void		 dv_help_paint(struct dv_cell *, unsigned cols, unsigned rows, const dv_session *);
+void		 dv_help_scroll(dv_session *, bool down);
 void		 dv_confirm_paint(struct dv_cell *desk, unsigned cols,
 		    unsigned rows, const char *msg);
 
@@ -1403,13 +1503,16 @@ void		 dv_im_reset(struct dv_im *);
 const char	*dv_im_name(int method);
 
 struct dv_window *dv_window_open(struct dv_session *, const char *cmd,
-		    char *const *cmd_argv, int snap, const char *cwd);
+		    char *const *cmd_argv, int snap, const char *cwd, bool restoring = false);
 struct dv_window *dv_window_split(struct dv_window *, int below,
 		    char *const *cmd_argv, const char *cwd);
 void		 dv_window_close(struct dv_window *);
 void		 dv_window_raise(struct dv_window *);
 extern int (*dv_agent_app_hook)(struct dv_window *, const char *, size_t);
 void		 dv_window_focus(struct dv_window *);
+void dv_window_report_size(dv_window *);
+void dv_display_preference_changed(dv_window *);
+bool		 dv_window_has_focus(const dv_window *);
 void		 dv_window_report_focus(struct dv_window *, bool force = false);
 struct dv_window *dv_window_find(struct dv_session *, unsigned id);
 void		 dv_window_default_geom(struct dv_desktop *, struct dv_geom *);
@@ -1417,6 +1520,32 @@ void		 dv_window_banner(struct dv_window *);
 void		 dv_window_set_pty_size(struct dv_window *);
 void		 dv_window_resize_to(struct dv_window *, unsigned cols,
 		    unsigned rows);
+void		 dv_layout_reflow(dv_session *);
+bool		 dv_layout_managed(const dv_window *);
+void		 dv_layout_add(dv_window *);
+void		 dv_layout_focus(dv_window *);
+dv_window	*dv_layout_remove(dv_window *);
+bool		 dv_layout_split_rect(dv_window *, bool below, dv_geom *, dv_geom *);
+void		 dv_layout_insert(dv_window *, dv_window *, bool below);
+void		 dv_layout_mode(dv_session *, bool tmux);
+void		 dv_layout_zoom(dv_window *, bool zoom);
+void		 dv_layout_show(dv_window *, bool show);
+bool		 dv_layout_break(dv_window *, const dv_geom *placement = nullptr);
+bool		 dv_layout_join(dv_window *, dv_window *, bool below);
+bool		 dv_layout_move_pane(dv_window *, dv_window *, bool below, bool before);
+dv_geom		 dv_layout_frame(const dv_window *);
+void		 dv_layout_place(dv_window *, dv_geom);
+dv_window	*dv_layout_neighbor(dv_window *, int dx, int dy);
+dv_window	*dv_layout_next_pane(dv_window *);
+void		 dv_layout_resize_pane(dv_window *, int dx, int dy);
+dv_pane		*dv_layout_divider_at(dv_session *, dv_window *hit, int x, int y);
+int64_t		 dv_layout_divider_edge(const dv_pane *);
+void		 dv_layout_resize_divider(dv_session *, dv_pane *, int64_t delta);
+bool		 dv_layout_cancel_drag(dv_session *);
+void		 dv_layout_write(dv_session *, dv_buf *);
+bool		 dv_layout_read_tab(dv_session *, const char *);
+void		 dv_layout_read_last(dv_session *, const char *);
+void		 dv_layout_restore(dv_session *, bool tmux);
 
 int		 dv_pty_spawn(struct dv_window *, const char *cmd,
 		    char *const *cmd_argv);
@@ -1498,6 +1627,7 @@ void		 dv_state_inherit_fds(int on);
 int		 dv_server_takeover(const char *, const char *, int);
 struct dv_window *dv_window_adopt(struct dv_session *, unsigned, int, pid_t,
 		    unsigned, unsigned);
+void dv_screen_reflow(dv_screen *, unsigned cols, unsigned rows);
 void		 dv_screen_sb_push(struct dv_screen *, const struct dv_cell *, unsigned);
 void		 dv_cells_encode(struct dv_buf *, const struct dv_cell *, unsigned);
 unsigned	 dv_cells_decode(const char *, struct dv_cell *, unsigned);
@@ -1512,6 +1642,7 @@ const char	*dv_im_datadir(void);
 char		*dv_exe_path(void); /* allocated canonical path; caller frees */
 
 /* src/kbd.cc: the kitty keyboard protocol per window. */
+std::string dv_kbd_bytes(const dv_key *, int flags, std::string_view legacy, std::string_view text);
 size_t		 dv_kbd_encode(const struct dv_key *, int flags, unsigned char *,
 		    size_t);
 size_t		 dv_key_pack(const struct dv_key *, unsigned char *, size_t);

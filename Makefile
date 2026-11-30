@@ -1,3 +1,4 @@
+.DEFAULT_GOAL := all
 CXX      ?= c++
 CXXFLAGS ?= -std=c++23 -Wall -Wextra -O2 -g
 CPPFLAGS += -Isrc
@@ -22,7 +23,7 @@ ifeq ($(UNAME),Linux)
 LIBS += -lutil -lrt
 endif
 
-SRCS = src/agent.cc src/dv.cc src/client.cc src/server.cc src/session.cc src/window.cc \
+SRCS = src/agent.cc src/dv.cc src/client.cc src/server.cc src/session.cc src/window.cc src/layout.cc \
        src/desktop.cc src/pty.cc src/sock.cc src/msg.cc src/buf.cc \
        src/xmalloc.cc src/log.cc src/host.cc src/menu.cc src/term.cc src/silkie.cc src/pstatus.cc src/xfer.cc \
        src/kbd.cc src/config.cc src/saved.cc src/state.cc src/compose.cc src/unicode.cc src/im.cc src/sixel.cc src/png.cc \
@@ -38,7 +39,16 @@ HB_CFLAGS := $(shell pkg-config --cflags harfbuzz)
 HB_LIBS   := $(shell pkg-config --libs harfbuzz)
 CPPFLAGS  += $(HB_CFLAGS)
 LIBS      += $(HB_LIBS)
-VECOBJ    = src/vector/vector.o src/vtext.o
+SVG_CFLAGS := $(shell pkg-config --cflags librsvg-2.0 expat)
+SVG_LIBS   := $(shell pkg-config --libs librsvg-2.0 expat)
+LIBS += $(SVG_LIBS) $(shell pkg-config --libs json-c)
+src/silkie_access.o: CPPFLAGS += $(shell pkg-config --cflags json-c)
+src/svg.o src/tmuxport/kitty.o: src/svg.hpp
+src/pstatus.o src/silkie.o src/silkie_access.o: src/text_codec.hpp
+src/silkie.o src/silkie_access.o src/server.o src/compose.o src/term.o src/state.o src/tmuxport/kitty.o: src/silkie_access.hpp
+$(OBJS) src/silkie_access.o: src/flow.hpp
+src/svg.o: CPPFLAGS += $(SVG_CFLAGS)
+VECOBJ    = src/vector/vector.o src/vtext.o src/svg.o src/silkie_access.o
 
 .PHONY: all test test-installer clean track install uninstall
 
@@ -125,8 +135,11 @@ test: test-notifications test-pointer test-silkie all test-desktop test-host tes
 	sh regress/skeleton.sh
 	python3 regress/pointer.py
 	python3 regress/silkie.py
+	python3 regress/participants.py
+	python3 regress/silkie-wire.py
 	python3 regress/layers.py
 	python3 regress/tiling.py
+	python3 regress/tmux-mode.py
 	python3 regress/pictures.py
 	python3 regress/silkie-real.py
 	python3 regress/ink.py
@@ -171,7 +184,7 @@ uninstall:
 	    "$(DESTDIR)$(MANDIR)/man7/odin-seat-protocols.7"
 
 clean:
-	rm -f odin-seat test-notifications test-pointer test-silkie test-desktop test-host test-menu test-term test-im test-codec test-config $(OBJS) src/tmuxport/*.o src/vector/*.o src/vtext.o .track-tmux-drift
+	rm -f odin-seat test-notifications test-pointer test-silkie test-desktop test-host test-menu test-term test-im test-codec test-config $(OBJS) $(VECOBJ) src/tmuxport/*.o src/vector/*.o .track-tmux-drift
 
 test-pointer: src/test-pointer.cc src/term.cc src/silkie.cc src/pstatus.cc src/xfer.cc src/tmuxport/kitty.cc $(VECOBJ) src/sixel.cc src/png.cc src/buf.cc src/xmalloc.cc src/log.cc src/dv.hpp src/pointer_coordinates.hpp src/goblin_pointer.hpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(LDFLAGS) -o $@ src/test-pointer.cc src/term.cc src/silkie.cc src/pstatus.cc src/xfer.cc src/tmuxport/kitty.cc $(VECOBJ) src/sixel.cc src/png.cc src/buf.cc src/xmalloc.cc src/log.cc $(LIBS)

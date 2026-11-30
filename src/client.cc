@@ -302,6 +302,8 @@ send_identify(struct dv_conn *c, int display, struct dv_size sz,
 		dv_buf_append(&b, hl, 2);
 		dv_buf_append(&b, fx, (size_t)fn);
 	}
+	const unsigned char tmux = dv_tmux_start;
+	dv_buf_append(&b, &tmux, 1);
 	rc = dv_conn_send(c, DV_MSG_IDENTIFY, b.data, b.len);
 	dv_buf_free(&b);
 	return (rc);
@@ -640,8 +642,14 @@ dv_client_run(const char *sock_path, int display, struct dv_size sz,
 					ver[vl] = '\0';
 					got_hello = 1;
 					if (proto == DV_PROTOCOL) {
-						if (upgrading)
+						if (upgrading) {
 							dv_log("server upgraded to %s", ver);
+							if (dv_tmux_start) {
+								char mode[] = "set-mode", tmux[] = "tmux";
+								char *av[] = {mode, tmux, nullptr};
+								send_command(&conn, av);
+							}
+						}
 						upgrading = 0;
 					} else if (display && !upgrading && proto >= 4 &&
 					    proto < DV_PROTOCOL) {

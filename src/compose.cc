@@ -8,6 +8,8 @@
  */
 
 #include "dv.hpp"
+#include "silkie.hpp"
+#include "silkie_access.hpp"
 #include "pstatus.hpp"
 
 #include <algorithm>
@@ -68,6 +70,7 @@ put_desk(struct dv_cell *desk, unsigned W, unsigned H,
 	if ((unsigned)x >= W || (unsigned)y >= H)
 		return;
 	c = &desk[(unsigned)y * W + (unsigned)x];
+	*c = {};
 	c->ch = ch;
 	c->fg = fg;
 	c->bg = bg;
@@ -186,7 +189,9 @@ stamp_placements(struct dv_cell *desk, unsigned W, unsigned H,
 			return (a->child_id < b->child_id);
 		return (a->dv_id < b->dv_id);
 	});
-	for (const auto *p : placements) {
+	for (const auto *logical : placements) {
+		auto mapped = dv_physical_placement(*logical,w->screen.flow,w->lcols,w->lrows);
+		auto *p = &mapped;
 		unsigned		 r, c;
 
 		if (!p->used || p->virt || p->alt != w->screen.alt_on ||
@@ -196,7 +201,7 @@ stamp_placements(struct dv_cell *desk, unsigned W, unsigned H,
 			int	wy = p->row + (int)r;
 			int	y = wy - (int)w->oy;
 
-			if (wy < 0 || wy >= (int)w->screen.rows || y < 0 ||
+			if (wy < 0 || wy >= (int)(w->screen.flow & 4 ? w->screen.cols : w->screen.rows) || y < 0 ||
 			    (unsigned)y >= w->geom.rows)
 				continue;
 			for (c = 0; c < p->cols; c++) {
@@ -205,7 +210,7 @@ stamp_placements(struct dv_cell *desk, unsigned W, unsigned H,
 				int		 dx = ix + x, dy = iy + y;
 				struct dv_cell	*dc;
 
-				if (wx < 0 || wx >= (int)w->screen.cols ||
+				if (wx < 0 || wx >= (int)(w->screen.flow & 4 ? w->screen.rows : w->screen.cols) ||
 				    x < 0 || (unsigned)x >= w->geom.cols ||
 				    dx < 0 || dy < 0 || (unsigned)dx >= W ||
 				    (unsigned)dy >= H)
@@ -220,6 +225,8 @@ stamp_placements(struct dv_cell *desk, unsigned W, unsigned H,
 					    (dc->attr & DV_ATTR_REV)))
 						continue;
 				}
+				dc->narrow = false;
+				dc->reading = {};
 				dc->ch = DV_KITTY_PLACEHOLDER;
 				dc->fg = p->dv_id;
 				dc->bg = DV_COLOR_DEFAULT;
@@ -468,16 +475,45 @@ paint_window(struct dv_cell *desk, unsigned W, unsigned H, struct dv_window *w)
 
 	for (y = 0; y < w->geom.rows; y++) {
 		for (x = 0; x < w->geom.cols; x++) {
-			unsigned	 sx = x + w->ox;
-			unsigned	 sy = y + w->oy;
+			auto [sx, sy] = dv_flow_logical(w->screen.flow, w->lcols, w->lrows,
+			    x + w->ox, y + w->oy);
 			struct dv_cell	*c = dv_screen_disp_at(&w->screen, sx, sy);
+			if (c && (w->screen.flow & 5) == 1) {
+				// A wide glyph on a reversed row still paints from its physical left.
+				if (!c->ch && sx > 0) c = dv_screen_disp_at(&w->screen,sx-1,sy);
+				else if (c->attr & DV_ATTR_WIDE) c = dv_screen_disp_at(&w->screen,sx+1,sy);
+			}
 			int		 dx = ix + (int)x, dy = iy + (int)y;
 
 			if (c == nullptr || dx < 0 || dy < 0 ||
 			    (unsigned)dx >= W || (unsigned)dy >= H)
 				continue;
 			/* Whole-cell copy so image placeholders keep irow/icol. */
-			desk[(unsigned)dy * W + (unsigned)dx] = *c;
+			auto &painted = desk[(unsigned)dy * W + (unsigned)dx];
+			painted = *c;
+			if ((w->screen.flow & 4) && (painted.attr & DV_ATTR_WIDE)) {
+				painted.attr &= ~DV_ATTR_WIDE;
+				painted.narrow = true;
+			}
+			if (w->screen.flow && !painted.reading.kind && painted.ch && painted.ch != U' ') {
+				int stride = c->attr & DV_ATTR_WIDE ? 2 : 1;
+				auto next = dv_flow_physical(w->screen.flow,w->lcols,w->lrows,sx+stride,sy);
+				painted.reading.kind = 6;
+				painted.reading.x = next.first - (x+w->ox);
+				painted.reading.y = next.second - (y+w->oy);
+			}
+			if (painted.reading.kind == 7) {
+				auto target = dv_flow_physical(w->screen.flow, w->lcols, w->lrows,
+				    painted.reading.x, painted.reading.y);
+				if (target.first < w->ox || target.second < w->oy ||
+				    target.first >= int64_t(w->ox) + w->geom.cols || target.second >= int64_t(w->oy) + w->geom.rows)
+					painted.reading.kind = 5;
+				else {
+					painted.reading.kind = 6;
+					painted.reading.x = target.first - (x + w->ox);
+					painted.reading.y = target.second - (y + w->oy);
+				}
+			}
 			if (own != nullptr)
 				(*own)[(size_t)dy * W + (size_t)dx] = w->id;
 			if (w->screen.pal.any && c->ch != DV_KITTY_PLACEHOLDER &&
@@ -584,6 +620,8 @@ mode_text(int mode)
 		return ("POSITION  1-9 snap  Esc cancel");
 	case DV_IN_SPLIT:
 		return ("SPLIT  R right  B below  Esc cancel");
+	case DV_IN_JOIN:
+		return ("JOIN WINDOW  R to the right  B below  Esc cancel");
 	default:
 		return (nullptr);
 	}
@@ -604,6 +642,50 @@ paint_status(struct dv_cell *desk, unsigned W, unsigned H, const char *msg)
 
 		put_desk(desk, W, H, (int)x, y, ch, 0, 6, DV_ATTR_BOLD);
 	}
+}
+
+static void
+paint_tmux(dv_session *s, dv_cell *desk, unsigned W, unsigned H)
+{
+	if (s->dividers != nullptr)
+		for (const auto *node : *s->dividers) {
+			const auto &a = node->first->rect;
+			const auto &r = node->rect;
+			if (node->below) {
+				for (unsigned x = 0; x < r.cols; x++)
+					put_desk(desk, W, H, r.x + x, a.y + a.rows, CP_H, 10, 0, 0);
+			} else {
+				for (unsigned y = 0; y < r.rows; y++)
+					put_desk(desk, W, H, a.x + a.cols, r.y + y, CP_V, 10, 0, 0);
+			}
+		}
+	if (H < 2)
+		return;
+	paint_status(desk, W, H, "");
+	std::string status = "[" + std::string(s->name) + "] ";
+	auto *focused = s->desktop.focused;
+	auto *active_tab = focused != nullptr ? focused->tab : nullptr;
+	if (s->tabs != nullptr)
+		for (const auto &[index, tab] : *s->tabs) {
+			bool active = active_tab == &tab;
+			if (!active && status.size() >= W) {
+				if (active_tab != nullptr && index < active_tab->index)
+					continue;
+				break;
+			}
+			const auto *node = tab.root;
+			while (node->first != nullptr)
+				node = node->first;
+			const auto *w = node->window;
+			std::string entry = std::to_string(index) + ":" +
+			    (w->title[0] ? w->title : w->cmd);
+			if (active && status.size() + entry.size() + 2 > W)
+				status = "< ";
+			status += entry;
+			status += active ? (focused->zoomed ? "*Z " : "* ") :
+			    s->previous_tab == &tab ? "- " : "  ";
+		}
+	put_text(desk, W, H, 0, H - 1, W, status, 0, 6, DV_ATTR_BOLD);
 }
 
 /*
@@ -704,7 +786,8 @@ dv_compose_cells(struct dv_session *s, struct dv_cell *desk)
 	/* Backdrop: a dim stipple on black, so a floating window reads as
 	 * floating and the desktop is never mistaken for a window. */
 	for (i = 0; i < W * H; i++) {
-		desk[i].ch = dv_backdrop_glyph;	/* light shade ░ unless configured */
+		desk[i] = {};
+		desk[i].ch = s->tmux ? U' ' : dv_backdrop_glyph;
 		desk[i].fg = 8;		/* bright black (grey) */
 		desk[i].bg = 0;		/* black */
 		desk[i].attr = 0;
@@ -730,7 +813,7 @@ dv_compose_cells(struct dv_session *s, struct dv_cell *desk)
 	s->xcur_any = 0;
 	for (auto *window : list) {
 		window_layering(window);
-		if (window->klayered && !window->hidden && !window->aside)
+		if ((window->klayered || window->access) && !window->hidden && !window->aside)
 			layered = true;
 	}
 	if (layered) {
@@ -743,10 +826,22 @@ dv_compose_cells(struct dv_session *s, struct dv_cell *desk)
 	}
 	for (auto *window : list)
 		paint_window(desk, W, H, window);
+	if (s->tmux)
+		paint_tmux(s, desk, W, H);
 	/* What is drawn over the windows from here on takes their cells. */
 	if (layered)
 		under.assign(desk, desk + (size_t)W * H);
 	st = mode_text(s->input_mode);
+	if (s->drag == DV_DRAG_PANE) {
+		const auto &edge = s->pane_drop_edge;
+		for (unsigned y = 0; y < edge.rows; ++y)
+			for (unsigned x = 0; x < edge.cols; ++x)
+				put_desk(desk, W, H, edge.x + x, edge.y + y,
+				    edge.cols == 1 ? CP_V : CP_H, 11, 4, DV_ATTR_BOLD);
+		st = s->pane_drop_label;
+	}
+	if (st == nullptr)
+		st = s->layout_notice;
 	if (st == nullptr && s->broadcast) {
 		static char	bst[128];
 		size_t		nsel = 0;
@@ -796,7 +891,7 @@ dv_compose_cells(struct dv_session *s, struct dv_cell *desk)
 	if (st != nullptr)
 		paint_status(desk, W, H, st);
 	if (s->menu_open)
-		dv_menu_paint(desk, W, H);
+		dv_menu_paint(desk, W, H, s->tmux);
 	if (s->switch_open)
 		dv_switch_paint(desk, W, H, s);
 	if (s->uni_open)
@@ -805,14 +900,17 @@ dv_compose_cells(struct dv_session *s, struct dv_cell *desk)
 		dv_confirm_paint(desk, W, H,
 		    "Quit odin-seat and close every window?   y / n");
 	if (s->kill_confirm) {
-		std::string question = "Force-kill window " + std::to_string(s->kill_confirm) +
+		std::string question = s->close_confirm ?
+		    (s->close_tab_confirm ? "Close this window and all its panes?  y / n" :
+		    "Close this pane?  y / n") :
+		    "Force-kill pane " + std::to_string(s->kill_confirm) +
 		    "? Unsaved work is lost.  y / n";
 
 		dv_confirm_paint(desk, W, H,
 		    question.c_str());
 	}
 	if (s->help_open)
-		dv_help_paint(desk, W, H);
+		dv_help_paint(desk, W, H, s);
 	if (s->xfer_prompt) {			/* a file transfer asks */
 		const char	*lines[4];
 		int		 i;
@@ -855,8 +953,9 @@ dv_compose_cursor(struct dv_session *s, int *cx, int *cy, int *vis)
 	framed = dv_window_framed(fw);
 	cc = fw->screen.cc < fw->screen.cols ? fw->screen.cc :
 	    fw->screen.cols - 1;
-	*cx = fw->geom.x + (framed ? 1 : 0) + (int)cc - (int)fw->ox + 1;
-	*cy = fw->geom.y + (framed ? 1 : 0) + (int)fw->screen.cr -
+	auto [px, py] = dv_flow_physical(fw->screen.flow, fw->lcols, fw->lrows, cc, fw->screen.cr);
+	*cx = fw->geom.x + (framed ? 1 : 0) + int(px) - (int)fw->ox + 1;
+	*cy = fw->geom.y + (framed ? 1 : 0) + int(py) -
 	    (int)fw->oy + 1;
 	if (*cx < 1 || *cy < 1 || (unsigned)*cx > W || (unsigned)*cy > H) {
 		*cx = *cy = 1;
@@ -1089,7 +1188,7 @@ static int
 cell_same_for(const struct dv_view *v, const struct dv_cell *a,
     const struct dv_cell *b)
 {
-	if (!cell_eq(a, b))
+	if ((v->flow && a->reading != b->reading) || !cell_eq(a, b))
 		return (0);
 	return (!v->depth || v->focus_px == 0.0f || a->focus == b->focus);
 }
@@ -1097,7 +1196,7 @@ cell_same_for(const struct dv_view *v, const struct dv_cell *a,
 static int
 cell_eq(const struct dv_cell *a, const struct dv_cell *b)
 {
-	return (a->ch == b->ch && a->fg == b->fg && a->bg == b->bg &&
+	return (a->narrow == b->narrow && a->ch == b->ch && a->fg == b->fg && a->bg == b->bg &&
 	    a->attr == b->attr && a->irow == b->irow && a->icol == b->icol &&
 	    a->alpha == b->alpha && a->fg_br == b->fg_br && a->bg_br == b->bg_br &&
 	    a->fg_gamut == b->fg_gamut && a->bg_gamut == b->bg_gamut &&
@@ -1154,6 +1253,24 @@ struct dv_layers {
 	std::vector<unsigned>	 spare;		/* placement ids free again */
 	unsigned		 next = 1;
 };
+
+std::vector<std::pair<unsigned,unsigned>>
+dv_access_placements(dv_window *w, const dv_view &view, unsigned id)
+{
+	if (!view.gfx || !w->screen.kpl) return {};
+	const auto &placement = w->screen.kpl->at(id);
+	if (!w->klayered || placement.virt || !w->session->owner) {
+		if (view.kimg_gen && view.kimg_gen->contains(id)) return {{id,1}};
+		return {};
+	}
+	std::vector<std::pair<unsigned,unsigned>> result;
+	if (view.layers) {
+		auto shown = view.layers->shown.find(id);
+		if (shown != view.layers->shown.end())
+			for (const auto &piece : shown->second) result.emplace_back(piece.hid, piece.pid);
+	}
+	return result;
+}
 
 /* A frame's worth: what to show, and which images it needs first. */
 struct layer_plan {
@@ -1471,7 +1588,8 @@ layers_plan(struct dv_session *s, struct dv_view *v, unsigned W, int vx, int vy,
 				proto.depth = !v->depth ? 0 : w == s->desktop.focused ?
 				    focus_depth(v, p.depth) : p.depth;
 				unsigned		 iw, ih;
-				struct dv_kplace	 pv = placement_for_view(v, p,
+				auto physical = dv_physical_placement(p,w->screen.flow,w->lcols,w->lrows);
+				struct dv_kplace	 pv = placement_for_view(v, physical,
 				    found->second, &iw, &ih);
 
 				placement_pieces(w, &pv, iw, ih, rects, ix, iy,
@@ -2305,7 +2423,9 @@ window_flatten(struct dv_session *s, struct dv_window *w, unsigned cw,
 	std::sort(order.begin(), order.end(), [](const auto *a, const auto *b) {
 		return (a->z != b->z ? a->z < b->z : a->dv_id < b->dv_id);
 	});
-	for (const auto *p : order) {
+	for (const auto *logical : order) {
+		auto mapped = dv_physical_placement(*logical,w->screen.flow,w->lcols,w->lrows);
+		auto *p = &mapped;
 		auto	found = w->kimg->find(p->img);
 
 		if (found == w->kimg->end() || !found->second.done)
@@ -2959,7 +3079,12 @@ compose_frame(struct dv_session *s, const struct dv_cell *desk,
 			}
 			last_id = ~0u;		/* an ordinary cell resets fg */
 			sgr_emit(&b, c, &cur, v);
-			utf8_put(&b, c->ch ? c->ch : U' ');
+			if (c->narrow && (v->gfx || v->flow)) {
+				const char sized[] = "\033]66;w=1;";
+				dv_buf_append(&b, sized, sizeof sized-1);
+				utf8_put(&b,c->ch);
+				dv_buf_append(&b,"\033\\",2);
+			} else utf8_put(&b, c->ch ? c->ch : U' ');
 			px = x + width;
 			py = y;
 			x += width - 1;
@@ -3011,6 +3136,17 @@ compose_frame(struct dv_session *s, const struct dv_cell *desk,
 			dv_buf_append(&b, t, (size_t)n);
 	}
 
+	if (v->flow)
+		for (unsigned row = 0; row < vh; ++row)
+			for (unsigned col = 0; col < vw; ++col) {
+				const auto &cell = desk[(size_t(vy) + row) * W + vx + col];
+				const auto *old = !full && v->last ? &v->last[size_t(row)*vw + col] : nullptr;
+				if (!cell.ch || (cell.reading == dv_reading_hint{} && (!old || old->reading == dv_reading_hint{})) ||
+				    (old && *old == cell)) continue;
+				auto cmd = "\033]777;flow;v=1:op=link:x=" + std::to_string(col) + ":y=" +
+				    std::to_string(row) + dv_reading_fields(cell.reading) + "\033\\";
+				dv_buf_append(&b, cmd.data(), cmd.size());
+			}
 	if (v->last == nullptr)
 		v->last = dv_allocn<dv_cell>((size_t)vw * vh);
 	for (y = 0; y < vh; y++)

@@ -11,8 +11,10 @@
 int (*dv_agent_app_hook)(struct dv_window *, const char *, size_t) = nullptr;
 #include "notification_route.hpp"
 #include "silkie.hpp"
+#include "silkie_access.hpp"
 #include "pstatus.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <errno.h>
 #include <stdlib.h>
@@ -46,6 +48,9 @@ cell_blank(struct dv_cell *c, uint32_t fg, uint32_t bg)
 	c->fg_x = c->bg_x = c->u_x = 0;
 	c->font = 0;
 	c->depth = 0;
+	c->reading = {};
+	c->wrap_after = 0;
+	c->narrow = false;
 }
 
 static struct dv_cell *
@@ -130,6 +135,7 @@ dv_screen_free(struct dv_screen *s)
 	free(s->sub);
 	free(s->silk_brush);
 	free(s->silk_shown);
+	free(s->silk_selection);
 	delete s->kpl;
 	delete s->palstack;
 	memset(s, 0, sizeof *s);
@@ -208,6 +214,7 @@ dv_screen_disp_at(struct dv_screen *s, unsigned x, unsigned y)
 	blank.fg_x = blank.bg_x = blank.u_x = 0;
 	blank.font = 0;
 	blank.depth = 0;
+	blank.reading = {};
 	first = s->sb_len - s->sb_off;		/* virtual index of the top row */
 	vi = first + y;
 	if (vi < s->sb_len) {			/* a scrollback line */
@@ -250,6 +257,89 @@ dv_screen_resize(struct dv_screen *s, unsigned cols, unsigned rows)
 		s->cc = cols - 1;
 	clamp_save(&s->saved, cols, rows);
 	clamp_save(&s->saved_alt, cols, rows);
+}
+
+// A change of writing axes changes the width of each logical line. Keep
+// explicit newlines, join soft wraps and move the cursor with its character.
+void
+dv_screen_reflow(dv_screen *s, unsigned cols, unsigned rows)
+{
+	if (!cols || !rows || (s->cols == cols && s->rows == rows)) return;
+	dv_cell blank{};
+	cell_blank(&blank, DV_COLOR_DEFAULT, DV_COLOR_DEFAULT);
+	auto reflow = [&](dv_cell *&grid, bool active, bool primary) {
+		if (!grid) return;
+		std::vector<dv_cell> result;
+		size_t start = 0, used = 0, cursor_row = 0, cursor_col = 0;
+		bool newline = true;
+		auto new_row = [&] {
+			start = result.size();
+			result.resize(start + cols, blank);
+			used = 0;
+		};
+		auto append_row = [&](const dv_cell *line, unsigned length, bool cursor) {
+			if (newline) new_row();
+			const auto wrap = length ? line[length-1].wrap_after : 0;
+			unsigned edge = length;
+			if (wrap == 2) --edge;
+			else if (!wrap) {
+				while (edge && line[edge-1] == blank) --edge;
+			}
+			if (cursor) edge = std::max(edge, std::min(s->cc, length));
+			for (unsigned x = 0; x < edge; ++x) {
+				bool wide = (line[x].attr & DV_ATTR_WIDE) && x+1 < edge && cols > 1;
+				if (used == cols || (wide && used+1 == cols)) {
+					result.back().wrap_after = used == cols ? 1 : 2;
+					new_row();
+				}
+				if (cursor && x == s->cc) { cursor_row = start/cols; cursor_col = used; }
+				auto &cell = result[start+used++];
+				cell = line[x];
+				cell.wrap_after = 0;
+				if (wide) {
+					result[start+used] = line[++x];
+					result[start+used].wrap_after = 0;
+					if (cursor && x == s->cc) { cursor_row = start/cols; cursor_col = used; }
+					++used;
+				}
+			}
+			if (cursor && s->cc >= edge) { cursor_row = start/cols; cursor_col = used; }
+			newline = !wrap;
+		};
+		if (primary) {
+			for (unsigned n = 0; n < s->sb_len; ++n) {
+				unsigned i = (s->sb_head+n)%s->sb_cap;
+				append_row(s->sb[i], s->sb_w[i], false);
+				free(s->sb[i]); s->sb[i] = nullptr;
+			}
+			s->sb_head = s->sb_len = 0;
+		}
+		unsigned end = s->rows;
+		while (end > (active ? s->cr+1 : 1)) {
+			auto *row = grid + size_t(end-1)*s->cols;
+			if (!std::all_of(row,row+s->cols,[&](const dv_cell &c){return c == blank;})) break;
+			--end;
+		}
+		for (unsigned y = 0; y < end; ++y) append_row(grid+size_t(y)*s->cols, s->cols, active && y==s->cr);
+		size_t count = result.size()/cols;
+		size_t skipped = count > rows ? count-rows : 0;
+		if (primary)
+			for (size_t y=0; y<skipped; ++y) dv_screen_sb_push(s,result.data()+y*cols,cols);
+		auto *next = dv_allocn<dv_cell>(size_t(cols)*rows);
+		std::fill_n(next,size_t(cols)*rows,blank);
+		if (count) std::copy(result.begin()+skipped*cols,result.end(),next);
+		free(grid); grid = next;
+		if (active) {
+			s->cr = cursor_row >= skipped ? cursor_row-skipped : 0;
+			s->cc = cursor_col;
+		}
+	};
+	reflow(s->cells,true,!s->alt_on);
+	reflow(s->alt,false,s->alt_on);
+	s->cols=cols; s->rows=rows; s->mt=0; s->mb=rows-1;
+	s->sb_off=std::min(s->sb_len,s->sb_off);
+	clamp_save(&s->saved,cols,rows);
+	clamp_save(&s->saved_alt,cols,rows);
 }
 
 /*
@@ -364,7 +454,7 @@ cell_same(const struct dv_cell *a, const struct dv_cell *b)
 	    a->icol == b->icol && a->alpha == b->alpha && a->fg_br == b->fg_br &&
 	    a->bg_br == b->bg_br && a->fg_gamut == b->fg_gamut &&
 	    a->bg_gamut == b->bg_gamut && a->font == b->font &&
-	    a->depth == b->depth && a->fg_x == b->fg_x && a->bg_x == b->bg_x &&
+	    a->wrap_after == b->wrap_after && a->reading == b->reading && a->depth == b->depth && a->fg_x == b->fg_x && a->bg_x == b->bg_x &&
 	    a->u_x == b->u_x);
 }
 
@@ -372,8 +462,8 @@ void
 dv_cells_encode(struct dv_buf *b, const struct dv_cell *cells, unsigned n)
 {
 	unsigned	i = 0;
-	/* 18 hex u32s (144), 17 commas, a space, '*' and a decimal u32 (10): 173. */
-	char		t[176];
+	/* At most 23 hexadecimal u32 fields, delimiters, and a decimal u32 run. */
+	char		t[23 * 9 + 13];
 
 	while (i < n) {
 		unsigned	run = 1;
@@ -388,9 +478,14 @@ dv_cells_encode(struct dv_buf *b, const struct dv_cell *cells, unsigned n)
 		    cells[i].fg_br, cells[i].bg_br, cells[i].fg_gamut, cells[i].bg_gamut,
 		    cells[i].font, cells[i].depth);
 		/* Deep colours as three more fields, only where there are any. */
-		if (cells[i].fg_x != 0 || cells[i].bg_x != 0 || cells[i].u_x != 0)
+		if (cells[i].fg_x != 0 || cells[i].bg_x != 0 || cells[i].u_x != 0 || cells[i].reading != dv_reading_hint{} || cells[i].wrap_after)
 			l += snprintf(t + l, sizeof t - (size_t)l, ",%x,%x,%x",
 			    cells[i].fg_x, cells[i].bg_x, cells[i].u_x);
+		if (cells[i].reading != dv_reading_hint{} || cells[i].wrap_after) {
+			auto h = cells[i].reading;
+			l += snprintf(t + l, sizeof t - l, ",%x,%x,%x,%x", unsigned(h.kind), unsigned(h.line_break), unsigned(h.x), unsigned(h.y));
+		}
+		if (cells[i].wrap_after) l += snprintf(t+l, sizeof t-l, ",%x", unsigned(cells[i].wrap_after));
 		if (run > 1)
 			l += snprintf(t + l, sizeof t - (size_t)l, "*%u", run);
 		dv_buf_append(b, t, (size_t)l);
@@ -405,7 +500,7 @@ dv_cells_decode(const char *text, struct dv_cell *cells, unsigned n)
 	const char	*p = text;
 
 	while (i < n && *p != '\0') {
-		unsigned	v[18], run = 1, k;
+		unsigned	v[23]{}, run = 1, k;
 		char		*end;
 
 		while (*p == ' ')
@@ -427,7 +522,7 @@ dv_cells_decode(const char *text, struct dv_cell *cells, unsigned n)
 				p++;
 			}
 		}
-		for (k = 8; k < 18 && *p == ','; k++) {
+		for (k = 8; k < 23 && *p == ','; k++) {
 			p++;
 			v[k] = (unsigned)strtoul(p, &end, 16);
 			if (end == p)
@@ -439,6 +534,8 @@ dv_cells_decode(const char *text, struct dv_cell *cells, unsigned n)
 			p = end;
 		}
 		for (k = 0; k < run && i < n; k++, i++) {
+			cells[i].wrap_after = v[22] < 3 ? v[22] : 0;
+			cells[i].reading = {uint8_t(v[18] < 8 ? v[18] : 0), bool(v[19]), int(v[20]), int(v[21])};
 			cells[i].ch = v[0];
 			cells[i].fg = v[1];
 			cells[i].bg = v[2];
@@ -775,6 +872,7 @@ put_ch(struct dv_screen *s, uint32_t cp)
 	/* Deferred wrap: the cursor sits past the last column until then. */
 	if (s->cc >= s->cols) {
 		if (s->wrap) {
+			slot(s,s->cols-1,s->cr)->wrap_after = 1;
 			s->cc = 0;
 			index_down(s);
 		} else
@@ -784,6 +882,7 @@ put_ch(struct dv_screen *s, uint32_t cp)
 		if (!s->wrap)
 			return;
 		erase(s, s->cc, s->cr, 1);
+		slot(s,s->cols-1,s->cr)->wrap_after = 2;
 		s->cc = 0;
 		index_down(s);
 		if (s->cols < 2)
@@ -797,6 +896,8 @@ put_ch(struct dv_screen *s, uint32_t cp)
 	if (c == nullptr)
 		return;
 	c->ch = cp;
+	c->wrap_after = 0;
+	c->reading = s->reading;
 	c->fg = s->fg;
 	c->bg = s->bg;
 	c->attr = s->attr;
@@ -823,6 +924,8 @@ put_ch(struct dv_screen *s, uint32_t cp)
 		c = slot(s, s->cc + 1, s->cr);
 		if (c != nullptr) {
 			c->ch = 0;
+			c->reading = {};
+			c->wrap_after = 0;
 			c->fg = s->fg;
 			c->bg = s->bg;
 			c->attr = s->attr;
@@ -952,6 +1055,7 @@ reset(struct dv_screen *s)
 	s->bracketed = 0;
 	s->sync = 0;
 	s->focus_report = 0;
+	s->inband_resize = 0;
 	s->pointer_mode = 0;
 	s->visible = 1;
 	s->app_cursor = 0;
@@ -971,6 +1075,9 @@ reset(struct dv_screen *s)
 	s->depth = 0;
 	s->silk_tablet = s->silk_scroll = s->silk_gesture = 0;
 	s->silk_frame = s->silk_latency = s->silk_display = s->silk_ink = 0;
+	s->silk_participants = s->silk_mouse = false;
+	s->silk_actions = 0;
+	dv_strset(&s->silk_selection, nullptr);
 	s->silk_frame_seq = 0;
 	s->silk_frame_dirty = 0;
 	dv_strset(&s->silk_brush, nullptr);
@@ -1015,12 +1122,26 @@ dv_window_pty_send(struct dv_window *w, const void *data, size_t n)
 	dv_window_pty_flush(w);
 }
 
+bool
+dv_window_has_focus(const dv_window *w)
+{
+	if (!w || !w->session || w->hidden || w->aside || w->session->host_unfocused)
+		return false;
+	if (w->session->desktop.focused == w)
+		return true;
+	for (auto *p = dv_host_first_peer(); p; p = TAILQ_NEXT(p, entry))
+		if (p->session == w->session && !p->host_unfocused && p->participants)
+			for (const auto &[id, person] : *p->participants)
+				if (person.joined && person.window == w)
+					return true;
+	return false;
+}
+
 void
 dv_window_report_focus(struct dv_window *w, bool force)
 {
     if (!w || !w->screen.focus_report) return;
-    const bool focused = w->session && w->session->desktop.focused == w &&
-        !w->session->host_unfocused && !w->hidden && !w->aside;
+    const bool focused = dv_window_has_focus(w);
     if (force || w->focus_state != focused)
         dv_window_pty_send(w, focused ? "\033[I" : "\033[O", 3);
     w->focus_state = focused;
@@ -1696,6 +1817,9 @@ set_mode(struct dv_screen *s, int priv, int mode, int on)
 		else if (s->mouse == mode)
 			s->mouse = 0;
 		break;
+	case 2048:
+		s->inband_resize = on;
+		break;
 	case 1004:
 		s->focus_report = on;
 		break;
@@ -1757,6 +1881,19 @@ cell_pixels(const struct dv_window *w, unsigned *xp, unsigned *yp)
 		*xp = DV_DEFAULT_XPIXEL;
 	if (*yp == 0)
 		*yp = DV_DEFAULT_YPIXEL;
+	if (w->screen.flow & 4) std::swap(*xp, *yp);
+}
+
+void
+dv_window_report_size(dv_window *w)
+{
+	if (!w->screen.inband_resize) return;
+	unsigned xp, yp;
+	cell_pixels(w, &xp, &yp);
+	auto &sc = w->screen;
+	auto report = "\033[48;" + std::to_string(sc.rows) + ";" + std::to_string(sc.cols) +
+	    ";" + std::to_string(uint64_t(sc.rows) * yp) + ";" + std::to_string(uint64_t(sc.cols) * xp) + "t";
+	dv_window_pty_send(w, report.data(), report.size());
 }
 
 /* Private modes safe to save and restore wholesale (XTSAVE/XTRESTORE
@@ -1777,6 +1914,7 @@ mode_get(const struct dv_screen *s, int mode)
 	case 1006: return (s->mouse_sgr == 1);
 	case 1016: return (s->mouse_sgr == 2);
 	case 1007: return (s->alt_scroll);
+	case 2048: return s->inband_resize;
 	case 1004: return (s->focus_report);
 	case 2004: return (s->bracketed);
 	case 2026: return (s->sync);
@@ -1838,7 +1976,9 @@ xtrestore(struct dv_screen *s)
 static void
 do_csi(struct dv_window *w, int final)
 {
+    const bool was_reporting_size = w->screen.inband_resize;
     const bool was_reporting_focus = w->screen.focus_report;
+	const int old_alt = w->screen.alt_on;
 	struct dv_screen	*s = &w->screen;
 	char			 rep[64];
 	int			 a, b, i;
@@ -2092,6 +2232,13 @@ do_csi(struct dv_window *w, int final)
 	default:
 		break;
 	}
+	if (s->alt_on != old_alt) {
+		dv_access_screen_changed(w);
+		s->silk_actions = 0;
+		dv_strset(&s->silk_selection, nullptr);
+		dv_silkie_push(w->session);
+	}
+    if (!was_reporting_size && s->inband_resize) dv_window_report_size(w);
     if (!was_reporting_focus && s->focus_report) dv_window_report_focus(w, true);
 }
 
@@ -2127,28 +2274,33 @@ void
 dv_pointer_send(struct dv_window *w, const goblin::pointer::Message &m)
 {
     namespace gp = goblin::pointer;
-    int at = -1;
-    for (int i=0;i<w->npointer;++i) {
-        const auto &a=w->pointer_active[i];
-        if (a.kind==m.kind && a.device==m.device && a.contact==m.contact) { at=i; break; }
-    }
-    if (m.phase==gp::Down || m.phase==gp::Move) {
-        if (at<0) { if (w->npointer>=32) return; at=w->npointer++; }
-        w->pointer_active[at]=m;
-    } else if (m.phase==gp::Up || m.phase==gp::Cancel) {
-        if (at<0) return;
-        w->pointer_active[at]=w->pointer_active[--w->npointer];
+    if (m.phase != gp::Hover) {
+        if (!w->pointer_active)
+            w->pointer_active = new std::vector<gp::Message>;
+        auto &contacts = *w->pointer_active;
+        auto it = std::find_if(contacts.begin(), contacts.end(), [&](const auto &a) {
+            return a.kind == m.kind && a.device == m.device && a.contact == m.contact && a.participant == m.participant;
+        });
+        if (m.phase == gp::Down || m.phase == gp::Move) {
+            if (it == contacts.end()) contacts.push_back(m);
+            else *it = m;
+        } else {
+            if (it == contacts.end()) return;
+            contacts.erase(it);
+        }
     }
     const auto bytes=gp::encode(m); dv_window_pty_send(w,bytes.data(),bytes.size());
 }
 void
 dv_pointer_cancel(struct dv_window *w)
 {
-    while (w->npointer>0) {
-        auto m=w->pointer_active[w->npointer-1];
+    while (w->pointer_active && !w->pointer_active->empty()) {
+        auto m=w->pointer_active->back();
         m.phase=goblin::pointer::Cancel; m.buttons=m.p=0;
         dv_pointer_send(w,m);
     }
+    delete w->pointer_active;
+    w->pointer_active = nullptr;
     ++w->pointer_epoch;
 }
 
@@ -4001,7 +4153,7 @@ dv_vt_write_frame(struct dv_window *w, const void *buf, size_t n, int *ended)
 			default:
 				if (b == 'c') {
 					dv_pointer_cancel(w);
-					dv_silkie_cancel_window(w);
+					dv_silkie_reset_pane(w);
 				}
 				do_esc(s, b);
 				if (b == 'c') {

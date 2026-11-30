@@ -97,14 +97,7 @@ each client's host speaks:
 | anything | neither | coloured half-block cells, one pixel by two to the cell (`cell-pictures`) |
 
 Incoming pixels arrive by any kitty medium -- direct, file, temp file, or
-POSIX shared memory -- all accepted at the window endpoint. Outgoing, the
-medium odin-seat hands the host is `ODIN_SEAT_KITTY_MEDIUM` (`shm`
-default, or `tempfile`/`file`/`direct`); shm keeps large images out of the
-escape stream, and `direct` is the safe choice across a remote link. An
-image handed over in shared memory or a file goes with `S`, the bytes that
-are its data: a shared memory object is as large as the pages that hold
-it, and a vector scene, which is text to its end, is refused by a terminal
-that reads the padding after it as more records.
+POSIX shared memory -- all accepted at the window endpoint. Odin streams outgoing image bytes inline so the terminal can run on another machine.
 
 A program's kitty image is usually PNG, so kitty-to-sixel needs a PNG
 decoder; `src/png.cc` is an original one (zlib does the inflate) for the

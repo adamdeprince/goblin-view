@@ -15,11 +15,11 @@ int main(){
     gp::Message cap;assert(gp::parse(std::string_view(reinterpret_cast<char*>(w->pty_out.data),w->pty_out.len),cap));
     assert(cap.caps==7 && cap.w==600 && cap.h==400);
     w->pty_out.len=0;
-    gp::Message m;m.op=gp::Op::Event;m.phase=gp::Down;m.kind=gp::Pen;m.tool=2;m.valid=gp::Pressure|gp::Tilt;m.p=32768;m.tx=-1200;
-    dv_pointer_send(w,m);assert(w->npointer==1);w->pty_out.len=0;
-    send(w,gp::mode(false));assert(!w->npointer && !w->screen.pointer_mode);
+    gp::Message m;m.op=gp::Op::Event;m.phase=gp::Down;m.kind=gp::Pen;m.tool=2;m.valid=gp::Pressure|gp::Tilt;m.participant = UINT64_MAX; m.p=32768;m.tx=-1200;
+    dv_pointer_send(w,m);assert(w->pointer_active->size()==1);w->pty_out.len=0;
+    send(w,gp::mode(false));assert(!w->pointer_active && !w->screen.pointer_mode);
     assert(gp::parse(std::string_view(reinterpret_cast<char*>(w->pty_out.data),w->pty_out.len),cap));
-    assert(cap.phase==gp::Cancel && !cap.p && cap.tool==2 && cap.tx==-1200);
+    assert(cap.participant == UINT64_MAX && cap.phase==gp::Cancel && !cap.p && cap.tool==2 && cap.tx==-1200);
     assert(gp::window_coordinate(123*256+17,5,9,2,10,10)==103*256+17);
     assert(gp::window_coordinate(50*256,0,10,0,10,10)==-50*256);
     assert(gp::window_coordinate(50*256,2,3,0,10,20)==80*256);

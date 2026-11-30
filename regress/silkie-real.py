@@ -9,16 +9,13 @@ graphics manager, run without a window by the installed Silkie's Python --
 with the quiet flag taken off every graphics command, so that Silkie answers
 each one, and its image and placement tables read afterwards.
 
-It exists because of what the others missed: odin-seat hands a terminal
-image data in shared memory by default, every other test asked for it
-inline, and a vector scene in shared memory was refused by Silkie for the
-padding that follows it in the last page. Nothing here names a medium, so
-each case runs with the default one, and one of them again with a file.
+It checks that Silkie decodes complete inline images with both the default
+configuration and legacy local-medium preferences.
 
 Silkie is used as it is installed, as a program: nothing of it is linked or
 copied (docs/CLEANROOM.md). Without a Silkie on this machine, or with one
 whose screen cannot be driven this way, the test says so and passes."""
-import json,os,shutil,subprocess,sys,tempfile
+import json,os,re,shutil,subprocess,sys,tempfile
 from pathlib import Path
 GV=os.environ.get('GV',str(Path(__file__).resolve().parents[1]/'odin-seat'))
 
@@ -174,8 +171,5 @@ with tempfile.TemporaryDirectory() as temp:
         if res['placed'] is not None:
             want=2 if case=='pixels' else 1
             assert res['placed']>=want,(what,'and would draw it',res['placed'],res['sent'])
-        if not medium:
-            assert any('t=s,S=' in s for s in res['sent']),(what,'shared memory is the default, sent with its size',res['sent'])
-        if medium=='tempfile':
-            assert any('t=t,S=' in s for s in res['sent']),(what,'a file is sent with its size',res['sent'])
+        assert res['sent'] and all(not re.search(r'(?:^|,)t=[stfg](?:,|$)', hdr) for hdr in res['sent']), (what, 'all image transmissions use terminal bytes', res['sent'])
 print('regress/silkie-real.py: ok')

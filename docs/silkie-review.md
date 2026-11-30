@@ -256,3 +256,32 @@ display output and probe cases in `src/test-silkie.cc` and
 `src/test-host.cc`; and `regress/pstatus.py` (export, hierarchy, root
 record, prompt, frame badges, ConEmu OSC 9 and upgrade, through a real
 client and server).
+
+## Terminal protocols through SSH
+
+Reviewed the published protocols in Silkie `061acf627` and its working-tree
+participant pointer additions. Run `ssh -t workstation odin-seat` from
+Silkie. The terminal stream carries capability queries, graphics, input,
+application commands and replies. Pairing devices, displaying menus, copying
+text to the clipboard and synthesizing speech take place at the terminal.
+
+| Protocol | What Odin does for an application in a window |
+| --- | --- |
+| `keyboard-participants.1` | Tracks each pair's keyboard focus and drag capture. An opted-in application sees participant IDs. Ordinary applications receive their requested keyboard and mouse encodings. Tablet, touch, scroll and gesture events can identify the same participant. |
+| `actions.1` and `selection.1` | Keeps each window's subscriptions and published selection. The active desktop window supplies the native menu commands and Copy text. |
+| `a11y.1` | Projects text labels, placement descriptions, graphic glyph maps and editor views onto the attached display. Routes reveal events back to the editor that owns the view. |
+| `speech.1` | Routes requests and replies through an attached speech-capable terminal. Windows have separate style names and queues. Playback uses the speech backend of the chosen display. |
+| `flow.1` | Transforms the logical cell grid, pointer coordinates and reading-order links according to the window's writing axes. Reports logical dimensions through the PTY and terminal size queries. |
+| `display.1` | Reports display identity, appearance, accessibility preferences and languages from the display. Preference changes notify the foreground job and applications that enabled in-band resize. |
+| Kitty `f=201` | Handles static SVG queries, uploads and placements. Sends the original SVG to a compatible display or renders it to pixels with librsvg. |
+
+Odin advertises direct graphics transmission. It can still read a child’s
+existing local graphics file or shared-memory input on the Odin machine and
+transmit the bytes inline. A GPU surface handle has meaning only on the
+machine that created it.
+
+`regress/participants.py` drives two pairs in separate child PTYs and then in
+one shared window. `regress/silkie-wire.py` exercises the bidirectional serial
+protocols, including two windows reusing the same request ID and live server
+upgrades. `regress/silkie-real.py` checks graphics output against the installed
+Silkie parser.

@@ -49,8 +49,11 @@ dv_session_destroy(struct dv_session *s)
 {
 	struct dv_window	*w;
 
+	s->destroying = true;
 	while ((w = TAILQ_FIRST(&s->desktop.windows)) != NULL)
 		dv_window_close(w);
+	delete s->tabs;
+	delete s->dividers;
 	TAILQ_REMOVE(&dv_srv->sessions, s, entry);
 	dv_buf_free(&s->paste);
 	dv_buf_free(&s->mark);

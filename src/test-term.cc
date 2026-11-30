@@ -48,54 +48,6 @@ fresh(struct dv_window *w, unsigned cols, unsigned rows)
 	dv_screen_init(&w->screen, cols, rows);
 }
 
-/* Decode the base64 medium payload of a t=<m> transmit (the bytes after
- * the control block's ';', up to ST) into `out`. Returns the byte count,
- * 0 if there is no such transmit. */
-static size_t
-medium_name(const struct dv_buf *b, char m, char *out, size_t cap)
-{
-	char		key[6];
-	unsigned char	*at, *semi, *end;
-	size_t		i, o = 0, left;
-	int		acc = 0, bits = 0;
-
-	at = (unsigned char *)memmem(b->data, b->len, "\033_Ga=t", 6);
-	if (at == NULL)
-		return (0);
-	left = b->len - (size_t)(at - (unsigned char *)b->data);
-	semi = (unsigned char *)memchr(at, ';', left);
-	if (semi == NULL)
-		return (0);
-	snprintf(key, sizeof key, "t=%c", m);		/* medium must be present */
-	if (memmem(at, (size_t)(semi - at), key, 3) == NULL)
-		return (0);
-	end = semi + 1;
-	while (end < (unsigned char *)b->data + b->len && *end != 0x1b)
-		end++;
-	for (i = 0; semi + 1 + i < end && o < cap; i++) {
-		int	ch = semi[1 + i], v;
-
-		if (ch >= 'A' && ch <= 'Z')
-			v = ch - 'A';
-		else if (ch >= 'a' && ch <= 'z')
-			v = ch - 'a' + 26;
-		else if (ch >= '0' && ch <= '9')
-			v = ch - '0' + 52;
-		else if (ch == '+')
-			v = 62;
-		else if (ch == '/')
-			v = 63;
-		else
-			continue;
-		acc = (acc << 6) | v;
-		bits += 6;
-		if (bits >= 8) {
-			bits -= 8;
-			out[o++] = (char)((acc >> bits) & 0xff);
-		}
-	}
-	return (o);
-}
 
 static struct dv_kplace *
 first_place(struct dv_window *w)
@@ -1834,95 +1786,21 @@ main(void)
 	dv_screen_free(&w.screen);
 	dv_buf_free(&w.cap);
 
-	/*
-	 * Outgoing transmission medium is tunable (ODIN_SEAT_KITTY_MEDIUM)
-	 * and defaults to shared memory; direct, temp file and file also
-	 * work. The image here is a 1x1 RGB pixel "ABC".
-	 */
+	/* Every host transmission carries its pixels, including with an old local config. */
 	fresh(&w, 20, 6);
 	w.id = 7;
 	put(&w, "\033[H\033_Ga=T,f=24,s=1,v=1;QUJD\a");
 	p = first_place(&w);
-	if (p == NULL)
-		fail("the image made a placement to transmit");
+	if (p == nullptr) fail("image has a placement");
 	else {
-		struct dv_buf	tb;
-		char		nm[512], raw[64];
-		size_t		nn;
-
-		/* Default: shared memory. Verify the shm holds "ABC". */
-		unsetenv("ODIN_SEAT_KITTY_MEDIUM");
-		memset(&tb, 0, sizeof tb);
-		dv_kitty_transmit(&w, p, &tb);
-		if (memmem(tb.data, tb.len, "t=s,", 4) == NULL)
-			fail("the default emit medium is shared memory (t=s)");
-		nn = medium_name(&tb, 's', nm, sizeof nm - 1);
-		if (nn == 0)
-			fail("the shm transmit names a shared-memory object");
-		else {
-			int	fd;
-
-			nm[nn] = '\0';
-			fd = shm_open(nm, O_RDONLY, 0);
-			if (fd < 0)
-				fail("the named shared-memory object exists");
-			else {
-				void	*mp = mmap(NULL, 3, PROT_READ, MAP_SHARED,
-				    fd, 0);
-
-				if (mp == MAP_FAILED || memcmp(mp, "ABC", 3) != 0)
-					fail("the shm holds the decoded pixels");
-				else
-					munmap(mp, 3);
-				close(fd);
-				shm_unlink(nm);
-			}
-			(void)raw;
+		for (auto medium : {"shm", "tempfile", "file", "direct"}) {
+			setenv("ODIN_SEAT_KITTY_MEDIUM", medium, 1);
+			dv_buf output{};
+			dv_kitty_transmit(&w, p, &output);
+			if (!memmem(output.data, output.len, ";QUJD", 5) ||
+			    memmem(output.data, output.len, ",t=", 3)) fail("all image bytes travel inline");
+			dv_buf_free(&output);
 		}
-		dv_buf_free(&tb);
-
-		/* Direct: inline base64, no medium key. */
-		setenv("ODIN_SEAT_KITTY_MEDIUM", "direct", 1);
-		memset(&tb, 0, sizeof tb);
-		dv_kitty_transmit(&w, p, &tb);
-		if (memmem(tb.data, tb.len, "t=s", 3) != NULL ||
-		    memmem(tb.data, tb.len, "t=f", 3) != NULL ||
-		    memmem(tb.data, tb.len, "t=t", 3) != NULL)
-			fail("direct emits no out-of-band medium key");
-		if (memmem(tb.data, tb.len, "QUJD", 4) == NULL)
-			fail("direct emits the pixels inline as base64");
-		dv_buf_free(&tb);
-
-		/* Temp file: t=t, and the file exists (host would delete it). */
-		setenv("ODIN_SEAT_KITTY_MEDIUM", "tempfile", 1);
-		memset(&tb, 0, sizeof tb);
-		dv_kitty_transmit(&w, p, &tb);
-		if (memmem(tb.data, tb.len, "t=t,", 4) == NULL)
-			fail("tempfile emits t=t");
-		nn = medium_name(&tb, 't', nm, sizeof nm - 1);
-		if (nn > 0) {
-			struct stat	stt;
-
-			nm[nn] = '\0';
-			if (stat(nm, &stt) != 0 || stt.st_size != 3)
-				fail("the temp file holds the pixels");
-			unlink(nm);
-		} else
-			fail("the temp-file transmit names a path");
-		dv_buf_free(&tb);
-
-		/* File: t=f. */
-		setenv("ODIN_SEAT_KITTY_MEDIUM", "file", 1);
-		memset(&tb, 0, sizeof tb);
-		dv_kitty_transmit(&w, p, &tb);
-		if (memmem(tb.data, tb.len, "t=f,", 4) == NULL)
-			fail("file emits t=f");
-		nn = medium_name(&tb, 'f', nm, sizeof nm - 1);
-		if (nn > 0) {
-			nm[nn] = '\0';
-			unlink(nm);		/* we would otherwise defer this */
-		}
-		dv_buf_free(&tb);
 		unsetenv("ODIN_SEAT_KITTY_MEDIUM");
 	}
 	dv_screen_free(&w.screen);

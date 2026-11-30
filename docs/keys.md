@@ -18,6 +18,9 @@ start of a CSI, so the client holds it for `DV_ESC_TIMEOUT` (50 ms) and
 then delivers it; a kitty graphics reply is exempt and keeps
 accumulating.
 
+Menu `?` shows the pane keys for both modes. Use Up or Down to scroll
+through help, and Esc to close it.
+
 The menu key then a letter does not wait for the menu to be read, but
 the menu is drawn now: see **Drawing** below.
 
@@ -55,6 +58,34 @@ cell, Shift-arrows five. Enter keeps it, Esc restores.
 | 1–9 | Switch to that window (first nine; mouse selects any) |
 
 The menu key then a letter works without waiting for the menu to be read.
+
+## Tmux mode and panes
+
+Start with `odin-seat --tmux`, or tap Alt and press `G` to switch the
+current session between the overlapping desktop and tmux mode. In tmux
+mode, each window fills the workspace with tiled panes and the status bar
+shows the windows. The Alt-tap menu is available in both modes.
+
+- **Split** with Alt, then `%` to open on the right or `"` to open below.
+  Menu `E`, then `R` or `B`, works too. Both modes split the active pane.
+- **Move** a pane with Alt and a left-button drag. Drop at an edge of the
+  destination pane, on the desktop backdrop for a floating window, or on
+  the tmux status row for a new tmux window. Esc cancels the drop.
+- **Resize** adjacent panes by dragging their shared border.
+- **Close** a pane with Menu `C`, `kill-pane -w ID`, or by exiting its shell.
+  Menu `K` confirms a force-kill. `kill-pane -f -w ID` does it from a script.
+- **Promote** with Menu `P` in desktop mode. The active pane becomes a
+  floating window and its sibling takes the space it vacated.
+- **Join** with Menu `J` in desktop mode. Press `R` or `B` and choose
+  a target pane to put the current window and its panes beside or below it.
+
+In tmux mode, Ctrl-B followed by `c` opens a window. `%` splits to the
+right and `"` splits below. Arrows change panes, `o` cycles through them,
+and Ctrl-arrow or Alt-arrow moves a divider one or five cells.
+`n`, `p` and `l` change windows, and `0`–`9` select one by number.
+`z` toggles zoom, `x` closes the active pane after confirmation, and
+`&` closes its entire window after confirmation. Ctrl-B twice passes it
+through to the program.
 
 ## Unicode picker (Menu U)
 
@@ -232,3 +263,18 @@ the Alt tap (`menu menu`). Closing the menu clears the flag, and the
 next composed frame simply does not contain it — the diff repaints the
 cells it covered. Inner windows keep running behind it; their output
 updates their own screen model and is composited normally.
+
+### Silkie pair programming
+
+Enable **Shell → Pair Programming** in Silkie. In **Input Trial**, pair each
+mouse with its keyboard, then use Silkie in full screen. Clicking an Odin Seat
+window with a paired mouse assigns that keyboard to the window. Another pair
+can click and type in a different window, and both pairs can also use the same
+window. Each paired mouse keeps its application drag until its buttons are up.
+
+A program can query `keyboard-participants.1` and subscribe with
+`OSC 777;keyboard-participants;v=1:op=mode:mode=1 ST`. Add `:mouse=1` when the
+capability reply advertises it to receive tagged mouse reports with
+window-local pixel coordinates. Tablet, touch, gesture, and scroll reports
+carry the same session-local participant ID when the source has an assignment.
+Programs using ordinary keyboard and mouse input keep their terminal modes.

@@ -319,6 +319,8 @@ dv_desktop_resize(struct dv_desktop *d, struct dv_size sz)
 	d->ypixel = sz.ypixel;
 
 	TAILQ_FOREACH(w, &d->windows, entry) {
+		if (w->tab != nullptr && (w->session->tmux || w->tab->root != w->pane))
+			continue;
 		if (w->zoomed)
 			dv_zoom_geom(d->cols, d->rows, &w->geom);
 		else {

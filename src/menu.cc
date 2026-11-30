@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <string.h>
+#include <string_view>
 #include <strings.h>
 
 /*
@@ -21,9 +22,9 @@
  */
 static const struct dv_menu_item menu_items[] = {
 	{ "O",   "Open Window" },
-	{ "C",   "Close Window" },
-	{ "E",   "Split window (right / below)" },
-	{ "K",   "Kill hung window (asks first)" },
+	{ "C",   "Close active pane" },
+	{ "% \"", "Split pane (right / below). E: choose" },
+	{ "K",   "Force-kill pane (asks first)" },
 	{ "Z",   "Zoom (toggle full screen)" },
 	{ "R",   "Rearrange (move / resize / halves)" },
 	{ "X A", "Select this window / all or none" },
@@ -36,8 +37,8 @@ static const struct dv_menu_item menu_items[] = {
 	{ "M T", "Mark (copy mode) / Transfer the mark" },
 	{ "H S", "Hide window / Switch window (a list)" },
 	{ "Q",   "Quit odin-seat (close everything)" },
-	{ "",    "Halves: R + arrow, or \xe2\x86\x90\xe2\x86\x91\xe2\x86\x93\xe2\x86\x92 on a frame" },
-	{ "",    "Move/resize: R M or R R, arrows, Enter" },
+	{ "G",   "Switch to tmux mode" },
+	{ "P J", "Promote pane / Join window to a pane" },
 	{ "",    "Mouse: drag frame=move, corner=resize" },
 	{ "?",   "Help: keys, mouse  (Esc cancels)" },
 };
@@ -150,7 +151,7 @@ text(struct dv_cell *desk, unsigned W, unsigned H, unsigned x, unsigned y,
 }
 
 static void
-paint_box(struct dv_cell *desk, unsigned W, unsigned H)
+paint_box(struct dv_cell *desk, unsigned W, unsigned H, bool tmux)
 {
 	unsigned	x0 = (W - DV_MENU_W) / 2;
 	unsigned	y0 = (H - MENU_H) / 2;
@@ -181,15 +182,30 @@ paint_box(struct dv_cell *desk, unsigned W, unsigned H)
 
 	for (i = 0; i < MENU_NITEMS; i++) {
 		const struct dv_menu_item	*it = &menu_items[i];
+		const char *key = it->key;
+		const char *label = it->label;
 
-		if (it->key == NULL)
+		if (key == nullptr)
 			continue;
-		if (it->key[0] == '\0')		/* a note line, dimmed */
-			text(desk, W, H, x0 + 3, y0 + 2 + i, it->label, MENU_FG,
+		if (tmux) {
+			if (strcmp(key, "G") == 0)
+				label = "Switch to overlapping desktop";
+			else if (strcmp(key, "1-9") == 0) {
+				key = "0-9";
+				label = "Select tmux window";
+			} else if (strcmp(key, "H S") == 0) {
+				key = "S";
+				label = "Switch pane (a list)";
+			} else if (strcmp(key, "R") == 0 || strcmp(key, "L") == 0 ||
+			    strcmp(key, "P J") == 0 || key[0] == '\0')
+				continue;
+		}
+		if (key[0] == '\0')		/* a note line, dimmed */
+			text(desk, W, H, x0 + 3, y0 + 2 + i, label, MENU_FG,
 			    MENU_BG, DV_ATTR_DIM, DV_MENU_W - 4);
 		else {
-			snprintf(line, sizeof line, "\001%-3s\002  %s", it->key,
-			    it->label);
+			snprintf(line, sizeof line, "\001%-3s\002  %s", key,
+			    label);
 			text(desk, W, H, x0 + 2, y0 + 2 + i, line, MENU_FG,
 			    MENU_BG, 0, DV_MENU_W - 3);
 		}
@@ -197,7 +213,7 @@ paint_box(struct dv_cell *desk, unsigned W, unsigned H)
 }
 
 static void
-paint_bar(struct dv_cell *desk, unsigned W, unsigned H)
+paint_bar(struct dv_cell *desk, unsigned W, unsigned H, bool tmux)
 {
 	unsigned	x, n;
 
@@ -205,11 +221,10 @@ paint_bar(struct dv_cell *desk, unsigned W, unsigned H)
 		put(desk, W, H, x, H - 1, U' ', MENU_FG, MENU_BG, 0);
 	n = text(desk, W, H, 0, H - 1, " Menu ", MENU_BG, MENU_BORDER,
 	    DV_ATTR_BOLD, W);
-	text(desk, W, H, n, H - 1,
-	    "  \001O\002pen \001C\002lose \001Z\002oom \001R\002earrange"
-	    " \001E\002 split \001K\002 kill"
-	    " \001F\002 redraw \0011-9\002 \001D\002etach \001Q\002uit  (R M/R R + arrows,"
-	    " or drag frame)", MENU_FG, MENU_BG, 0, W > n ? W - n : 0);
+	text(desk, W, H, n, H - 1, tmux ?
+	    " \001G\002 desktop \001E\002 split \001O\002pen \001C\002lose \001Z\002oom \001S\002witch \001?\002 help" :
+	    " \001G\002 tmux \001E\002 split \001P\002 promote \001J\002 join \001O\002pen \001C\002lose"
+	    " \001Z\002oom \001R\002earrange \001?\002 help", MENU_FG, MENU_BG, 0, W > n ? W - n : 0);
 }
 
 /* A small centred confirm box: a prompt the compositor draws on top. */
@@ -302,9 +317,11 @@ dv_switch_list(const struct dv_session *s)
 {
 	const struct dv_window	*w;
 	std::vector<unsigned>	 ids;
+	const auto *source = s->join_source ? switch_find(s, s->join_source) : nullptr;
 
 	TAILQ_FOREACH(w, &s->desktop.windows, entry) {
-		if (switch_match(w, s->switch_filter))
+		if ((source == nullptr || w->tab != source->tab) &&
+		    switch_match(w, s->switch_filter))
 			ids.push_back(w->id);
 	}
 	return (ids);
@@ -348,7 +365,10 @@ dv_switch_paint(struct dv_cell *desk, unsigned W, unsigned H,
 	put(desk, W, H, x0 + bw - 1, y0, 0x2557, MENU_BORDER, MENU_BG, 0);
 	put(desk, W, H, x0, y0 + bh - 1, 0x255A, MENU_BORDER, MENU_BG, 0);
 	put(desk, W, H, x0 + bw - 1, y0 + bh - 1, 0x255D, MENU_BORDER, MENU_BG, 0);
-	text(desk, W, H, x0 + 2, y0, " Switch window: type to filter, arrows, Enter, Esc ",
+	text(desk, W, H, x0 + 2, y0, s->join_source ?
+	    " Join to pane: type to filter, arrows, Enter, Esc " :
+	    s->tmux ? " Switch pane: type to filter, arrows, Enter, Esc " :
+	    " Switch window: type to filter, arrows, Enter, Esc ",
 	    MENU_BORDER, MENU_BG, DV_ATTR_BOLD, bw - 4);
 	for (i = 0; i < shown; i++) {
 		const struct dv_window	*w = switch_find(s, ids[first + i]);
@@ -395,81 +415,127 @@ dv_switch_paint(struct dv_cell *desk, unsigned W, unsigned H,
 }
 
 void
-dv_menu_paint(struct dv_cell *desk, unsigned W, unsigned H)
+dv_menu_paint(struct dv_cell *desk, unsigned W, unsigned H, bool tmux)
 {
 	if (W == 0 || H == 0)
 		return;
 	if (dv_menu_box_fits(W, H))
-		paint_box(desk, W, H);
+		paint_box(desk, W, H, tmux);
 	else
-		paint_bar(desk, W, H);
+		paint_bar(desk, W, H, tmux);
 }
 
-/*
- * The ? help: the keys, the mouse, and what to set in Ghostty, in one
- * box on top of everything. Any key closes it.
- */
-void
-dv_help_paint(struct dv_cell *desk, unsigned W, unsigned H)
+static bool
+help_framed(unsigned W, unsigned H)
 {
-	static const char *const lines[] = {
-	    "The menu key is a tap of Alt (Option on a Mac): press, let go,",
-	    "or press Ctrl-\\.  Then a letter; Esc cancels.",
-	    "",
-	    "O open   C close   Z zoom   R rearrange   1-9 select   D detach   Q quit",
-	    "R then an arrow: to that half of the screen (also the arrows on a frame).",
-	    "X selects a window (also the dot on its frame), A all or none.  B types to",
-	    "the selected; L lays them out: F full  G grid  H rows  V columns  2 two.",
-	    "E then R/B: split right/below   K: force-kill a hung window (asks)",
-	    "U unicode keyboard   I input method (pinyin, wubi, zhuyin, romaji...)",
-	    "F screen redraw: repaint this terminal's text and images from scratch.",
-	    "Move: R M, then arrows (Shift = 5), Enter.   Resize: R R, arrows, Enter.",
-	    "Mouse: drag a frame to move, its corner to resize, the body to select",
-	    "text (copied on release).  Double-click a title to rename the window.",
-	    "Ghostty: in ~/.config/ghostty/config add",
-	    "    macos-option-as-alt = true",
-	    "so an Option tap opens the menu (Cmd+Shift+, reloads the config).",
-	    "Images: programs may draw with kitty graphics, vectors or sixel. Each",
-	    "terminal is shown them as it can: kitty graphics, sixel, or failing",
-	    "both as coloured half-block cells (config: cell-pictures = no).",
-	    "",
-	    "Any key closes this help.",
-	};
-	unsigned	n = sizeof lines / sizeof lines[0], i, bw = 0, bh = n + 2;
-	unsigned	x0, y0, x, y;
+	return W >= 11 && H >= 5;
+}
 
+static size_t
+help_body_height(unsigned W, unsigned H)
+{
+	return H - (help_framed(W, H) ? 4 : 0);
+}
+
+static std::vector<std::string>
+help_lines(unsigned W, unsigned H)
+{
+	static constexpr std::string_view lines[] = {
+	    "Tap Alt (Option), or press Ctrl-\\, to open the Odin menu.",
+	    "",
+	    "Panes in either mode",
+	    "% split right   \" split below   E then R/B choose the split",
+	    "C close pane   K force-kill (confirm)   Z zoom   S choose a pane",
+	    "Hold Alt and left-drag a pane to an edge of another pane.",
+	    "Drop on the backdrop or tmux status bar for a separate window.",
+	    "Esc cancels the drag. Drag a shared border to resize panes.",
+	    "",
+	    "Desktop pane keys",
+	    "P promote a pane to a floating window",
+	    "J then R/B join the window to the right of/below a target pane",
+	    "Choose a join target with arrows and Enter. Esc cancels.",
+	    "",
+	    "tmux pane keys after Ctrl-b",
+	    "% split right   \" split below   z zoom the active pane",
+	    "Arrows focus a pane   o cycle panes   w choose a pane",
+	    "Ctrl-arrow resize 1 cell   Alt-arrow resize 5 cells",
+	    "x close the active pane   & close its window (both confirm)",
+	    "[ copy mode   ] paste the mark   Ctrl-b send Ctrl-b to the pane",
+	    "c open window   n/p/l next/previous/last window   0-9 select",
+	    "d detach   ? help",
+	    "",
+	    "Other Odin menu keys",
+	    "O open   G toggle tmux mode   D detach   Q quit   F redraw",
+	    "M copy mode   T paste the mark   U Unicode keyboard   I input method",
+	    "X select   A all or none   B broadcast typing",
+	    "Desktop 1-9 focus   H hide   L layout (F/G/H/V/2)",
+	    "R then arrows snap. R M/R R move/resize with arrows. Shift = 5.",
+	    "Drag a frame to move it, its corner to resize, or its body to copy.",
+	    "Double-click a title to rename. Shift-drag selects over a mouse app.",
+	    "",
+	    "Ghostty on macOS",
+	    "Set macos-option-as-alt = true in ~/.config/ghostty/config.",
+	    "Cmd+Shift+, reloads the config.",
+	    "Images can use kitty graphics, Silkie vectors, sixel or coloured cells.",
+	};
+	size_t width = std::max(1u, W - (help_framed(W, H) ? 4 : 0));
+	std::vector<std::string> wrapped;
+	for (auto line : lines) {
+		while (line.size() > width) {
+			size_t end = line.rfind(' ', width);
+			if (end == std::string_view::npos || end == 0)
+				end = width;
+			wrapped.emplace_back(line.substr(0, end));
+			line.remove_prefix(end);
+			if (line.starts_with(' '))
+				line.remove_prefix(1);
+		}
+		wrapped.emplace_back(line);
+	}
+	return wrapped;
+}
+
+static size_t
+help_last(size_t lines, size_t room)
+{
+	return lines > room ? lines - room : 0;
+}
+
+void
+dv_help_scroll(dv_session *s, bool down)
+{
+	unsigned W = s->desktop.cols, H = s->desktop.rows;
+	size_t last = help_last(help_lines(W, H).size(), help_body_height(W, H));
+	size_t first = std::min(s->help_top, last);
+	if (down && first < last)
+		++first;
+	else if (!down && first > 0)
+		--first;
+	s->help_top = first;
+}
+
+void
+dv_help_paint(struct dv_cell *desk, unsigned W, unsigned H, const dv_session *s)
+{
 	if (W == 0 || H == 0)
 		return;
-	for (i = 0; i < n; i++)
-		if (strlen(lines[i]) + 4 > bw)
-			bw = (unsigned)strlen(lines[i]) + 4;
-	if (bw > W)
-		bw = W;
-	if (bh > H)
-		bh = H;
-	x0 = (W - bw) / 2;
-	y0 = (H - bh) / 2;
-	for (y = 0; y < bh; y++)
-		for (x = 0; x < bw; x++)
-			put(desk, W, H, x0 + x, y0 + y, U' ', MENU_FG, MENU_BG, 0);
-	for (x = 0; x < bw; x++) {
-		put(desk, W, H, x0 + x, y0, 0x2550, MENU_BORDER, MENU_BG, 0);
-		put(desk, W, H, x0 + x, y0 + bh - 1, 0x2550, MENU_BORDER, MENU_BG,
-		    0);
+	const auto lines = help_lines(W, H);
+	size_t room = help_body_height(W, H);
+	size_t first = std::min(s->help_top, help_last(lines.size(), room));
+	size_t shown = std::min(room, lines.size() - first);
+	if (help_framed(W, H)) {
+		const char *footer = W >= 29 ? "Up/Down scroll  Esc close" : "^/v Esc";
+		std::vector<const char *> page{W >= 18 ? "Odin Seat help" : "Help"};
+		for (size_t i = 0; i < shown; i++)
+			page.push_back(lines[first + i].c_str());
+		page.push_back(footer);
+		dv_prompt_paint(desk, W, H, page.data(), (unsigned)page.size());
+	} else {
+		for (unsigned y = 0; y < H; ++y) {
+			for (unsigned x = 0; x < W; ++x)
+				put(desk, W, H, x, y, U' ', MENU_FG, MENU_BG, 0);
+			if (y < shown)
+				text(desk, W, H, 0, y, lines[first + y].c_str(), MENU_FG, MENU_BG, 0, W);
+		}
 	}
-	for (y = 0; y < bh; y++) {
-		put(desk, W, H, x0, y0 + y, 0x2551, MENU_BORDER, MENU_BG, 0);
-		put(desk, W, H, x0 + bw - 1, y0 + y, 0x2551, MENU_BORDER, MENU_BG,
-		    0);
-	}
-	put(desk, W, H, x0, y0, 0x2554, MENU_BORDER, MENU_BG, 0);
-	put(desk, W, H, x0 + bw - 1, y0, 0x2557, MENU_BORDER, MENU_BG, 0);
-	put(desk, W, H, x0, y0 + bh - 1, 0x255A, MENU_BORDER, MENU_BG, 0);
-	put(desk, W, H, x0 + bw - 1, y0 + bh - 1, 0x255D, MENU_BORDER, MENU_BG,
-	    0);
-	text(desk, W, H, x0 + 2, y0, " Odin Seat help ", MENU_BORDER, MENU_BG,
-	    DV_ATTR_BOLD, bw - 3);
-	for (i = 0; i < n && i + 2 < bh; i++)
-		text(desk, W, H, x0 + 2, y0 + 1 + i, lines[i], MENU_FG, MENU_BG,
-		    i == 0 ? DV_ATTR_BOLD : 0, bw - 4);
 }

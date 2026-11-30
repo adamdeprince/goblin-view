@@ -28,97 +28,50 @@
 #define K_MOD_FIRST	57441u
 #define K_MOD_LAST	57454u
 
-static size_t
-emit(unsigned char *out, size_t cap, const char *s)
+/* The text field of a participant key can describe any number of scalars. */
+static std::string
+csi_u(const dv_key *k, int flags, unsigned code, unsigned mods, int type,
+    std::string_view text)
 {
-	size_t	n = strlen(s);
-
-	if (n > cap)
-		return (0);
-	memcpy(out, s, n);
-	return (n);
-}
-
-/* CSI code[:shifted[:base]] [; mods[:type]] [; text] u */
-static size_t
-csi_u(const struct dv_key *k, int flags, unsigned code, unsigned mods, int type,
-    unsigned char *out, size_t cap)
-{
-	char	buf[160];
-	int	n, with_type = (flags & KF_EVENTS) && type != 1;
-	int	text = (flags & KF_TEXT) && k->ntext > 0 && !(mods & KM_NONTEXT);
-
-	n = snprintf(buf, sizeof buf, "\033[%u", code);
+	std::string out = "\033[" + std::to_string(code);
 	if ((flags & KF_ALTERNATES) && (k->shifted || k->base)) {
+		out += ':';
 		if (k->shifted)
-			n += snprintf(buf + n, sizeof buf - (size_t)n, ":%u", k->shifted);
+			out += std::to_string(k->shifted);
 		if (k->base)
-			n += snprintf(buf + n, sizeof buf - (size_t)n, "%s:%u",
-			    k->shifted ? "" : ":", k->base);
+			out += ':' + std::to_string(k->base);
 	}
-	if (mods || with_type || text) {
-		n += snprintf(buf + n, sizeof buf - (size_t)n, ";%u", mods + 1);
+	bool with_type = (flags & KF_EVENTS) && type != 1;
+	bool with_text = (flags & KF_TEXT) && !(mods & KM_NONTEXT) && !text.empty();
+	if (mods || with_type || with_text) {
+		out += ';' + std::to_string(mods + 1);
 		if (with_type)
-			n += snprintf(buf + n, sizeof buf - (size_t)n, ":%d", type);
+			out += ':' + std::to_string(type);
 	}
-	if (text) {
-		int	i;
-
-		for (i = 0; i < k->ntext && i < 4; i++)
-			n += snprintf(buf + n, sizeof buf - (size_t)n, "%c%u",
-			    i ? ':' : ';', k->text[i]);
+	if (with_text) {
+		out += ';';
+		out += text;
 	}
-	snprintf(buf + n, sizeof buf - (size_t)n, "u");
-	return (emit(out, cap, buf));
+	return out + 'u';
 }
 
-/* CSI [1 ; mods[:type]] X for arrows, Home/End, F1 F2 F4, keypad Begin */
-static size_t
-csi_letter(int flags, char letter, unsigned mods, int type, unsigned char *out,
-    size_t cap)
+static std::string
+functional_key(int flags, std::string number, char final, unsigned mods, int type)
 {
-	char	buf[64];
-	int	with_type = (flags & KF_EVENTS) && type != 1;
-
+	std::string out = "\033[";
+	bool with_type = (flags & KF_EVENTS) && type != 1;
+	if (final == '~' || mods || with_type)
+		out += number;
 	if (mods || with_type) {
+		out += ';' + std::to_string(mods + 1);
 		if (with_type)
-			snprintf(buf, sizeof buf, "\033[1;%u:%d%c", mods + 1, type, letter);
-		else
-			snprintf(buf, sizeof buf, "\033[1;%u%c", mods + 1, letter);
-	} else
-		snprintf(buf, sizeof buf, "\033[%c", letter);
-	return (emit(out, cap, buf));
+			out += ':' + std::to_string(type);
+	}
+	return out + final;
 }
 
-/* CSI number [; mods[:type]] ~ for Insert, Delete, Page keys, F3, F5-F12 */
-static size_t
-csi_tilde(int flags, unsigned num, unsigned mods, int type, unsigned char *out,
-    size_t cap)
-{
-	char	buf[64];
-	int	with_type = (flags & KF_EVENTS) && type != 1;
-
-	if (mods || with_type) {
-		if (with_type)
-			snprintf(buf, sizeof buf, "\033[%u;%u:%d~", num, mods + 1, type);
-		else
-			snprintf(buf, sizeof buf, "\033[%u;%u~", num, mods + 1);
-	} else
-		snprintf(buf, sizeof buf, "\033[%u~", num);
-	return (emit(out, cap, buf));
-}
-
-static size_t
-legacy(const struct dv_key *k, unsigned char *out, size_t cap)
-{
-	if (k->nlegacy > cap)
-		return (0);
-	memcpy(out, k->legacy, k->nlegacy);
-	return (k->nlegacy);
-}
-
-size_t
-dv_kbd_encode(const struct dv_key *k, int flags, unsigned char *out, size_t cap)
+std::string
+dv_kbd_bytes(const dv_key *k, int flags, std::string_view legacy, std::string_view text)
 {
 	unsigned	mods = k->mods, code = k->code;
 	int		type = k->type ? k->type : 1;
@@ -126,51 +79,69 @@ dv_kbd_encode(const struct dv_key *k, int flags, unsigned char *out, size_t cap)
 	int		all = (flags & KF_ALL_ESCAPES) != 0;
 
 	if (flags == 0)
-		return (legacy(k, out, cap));
+		return std::string(legacy);
 	if (type == 3 && !(flags & KF_EVENTS))
-		return (0);			/* releases only when asked for */
+		return {};			/* releases only when asked for */
 	if (type == 2 && !(flags & KF_EVENTS))
 		type = 1;			/* a repeat is a press */
 
 	if (code >= K_MOD_FIRST && code <= K_MOD_LAST) {	/* a modifier key */
 		if (!all)
-			return (0);
-		return (csi_u(k, flags, code, mods, type, out, cap));
+			return {};
+		return (csi_u(k, flags, code, mods, type, text));
 	}
 	if (k->final != 'u' && k->final != '~' && k->final != 0)
-		return (csi_letter(flags, (char)k->final, mods, type, out, cap));
+		return (functional_key(flags, "1", (char)k->final, mods, type));
 	if (k->final == '~')
-		return (csi_tilde(flags, code, mods, type, out, cap));
+		return (functional_key(flags, std::to_string(code), '~', mods, type));
 
-	if (code >= K_FUNCTIONAL || all)	/* no legacy form, or none wanted */
-		return (csi_u(k, flags, code, mods, type, out, cap));
+	if ((code >= K_FUNCTIONAL && code <= K_MOD_LAST) || all)	/* no legacy form, or none wanted */
+		return (csi_u(k, flags, code, mods, type, text));
 
 	mods &= ~KM_LOCKS;			/* not reported for text keys */
 	if (code == 13 || code == 9 || code == 127) {	/* Enter, Tab, Backspace */
 		if (mods == 0 || !disamb) {
 			if (type == 3)
-				return (0);	/* no releases without all-escapes */
-			return (legacy(k, out, cap));
+				return {};	/* no releases without all-escapes */
+			return std::string(legacy);
 		}
-		return (csi_u(k, flags, code, mods, type, out, cap));
+		return (csi_u(k, flags, code, mods, type, text));
 	}
 	if (code == 27) {				/* Escape */
 		if (!disamb) {
 			if (type == 3)
-				return (0);
-			return (legacy(k, out, cap));
+				return {};
+			return std::string(legacy);
 		}
-		return (csi_u(k, flags, code, mods, type, out, cap));
+		return (csi_u(k, flags, code, mods, type, text));
 	}
 	/* A text key: escape it when a modifier makes it not text, or on
 	 * release; otherwise it is the text a legacy terminal would send. */
 	if ((mods & KM_NONTEXT) && disamb)
-		return (csi_u(k, flags, code, mods, type, out, cap));
+		return (csi_u(k, flags, code, mods, type, text));
 	if (type == 3)
-		return (csi_u(k, flags, code, mods, type, out, cap));
-	if (k->nlegacy == 0 && disamb)		/* e.g. super+key: no text */
-		return (csi_u(k, flags, code, mods, type, out, cap));
-	return (legacy(k, out, cap));
+		return (csi_u(k, flags, code, mods, type, text));
+	if (legacy.empty() && disamb)		/* e.g. super+key: no text */
+		return (csi_u(k, flags, code, mods, type, text));
+	return std::string(legacy);
+}
+
+size_t
+dv_kbd_encode(const dv_key *k, int flags, unsigned char *out, size_t cap)
+{
+	std::string text;
+	if (flags & KF_TEXT) {
+		for (int i = 0; i < k->ntext && i < (int)std::size(k->text); ++i) {
+			if (i) text += ':';
+			text += std::to_string(k->text[i]);
+		}
+	}
+	auto bytes = dv_kbd_bytes(k, flags,
+	    {reinterpret_cast<const char *>(k->legacy), k->nlegacy}, text);
+	if (bytes.size() > cap)
+		return 0;
+	memcpy(out, bytes.data(), bytes.size());
+	return bytes.size();
 }
 
 /* ---- on the wire between client and server ---- */

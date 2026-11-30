@@ -60,6 +60,8 @@ dv_window_default_geom(struct dv_desktop *d, struct dv_geom *g)
 void
 dv_window_banner(struct dv_window *w)
 {
+	if (w->session->tmux)
+		return;
 	static const char	*lines[] = {
 	    "\033[1;36m Odin Seat " DV_VERSION "\033[0m  Overlapping terminal windows.\r\n",
 	    " The \033[1;33mmenu key\033[0m is a tap of \033[1;33mAlt\033[0m"
@@ -89,11 +91,13 @@ dv_window_set_pty_size(struct dv_window *w)
 		w->lcols = w->geom.cols;
 		w->lrows = w->geom.rows;
 	}
-	if (w->screen.cols != w->lcols || w->screen.rows != w->lrows) {
+	unsigned cols = w->lcols, rows = w->lrows;
+	if (w->screen.flow & 4) std::swap(cols, rows);
+	if (w->screen.cols != cols || w->screen.rows != rows) {
 		dv_pointer_cancel(w);
 		dv_silkie_cancel_window(w);
 	}
-	dv_screen_resize(&w->screen, w->lcols, w->lrows);
+	dv_screen_resize(&w->screen, cols, rows);
 	dv_pty_resize(w);
 }
 
@@ -112,7 +116,7 @@ dv_window_resize_to(struct dv_window *w, unsigned cols, unsigned rows)
 	int			 framed = dv_window_framed(w);
 	unsigned		 cc = framed ? 2u : 0u, cr = framed ? 2u : 0u;
 
-	if (w->zoomed || w->hidden || w->aside)
+	if (dv_layout_managed(w) || w->zoomed || w->hidden || w->aside)
 		return;
 	if (cols == 0)
 		cols = d->cols > cc ? d->cols - cc : 1;
@@ -147,7 +151,14 @@ dv_window_raise(struct dv_window *w)
 			window->z = z++;
 		top = z - 1;
 	}
-	w->z = top + 1;
+	if (w->tab == nullptr)
+		w->z = top + 1;
+	else {
+		struct dv_window *it;
+		TAILQ_FOREACH(it, &d->windows, entry)
+			if (it->tab == w->tab)
+				it->z = top + 1;
+	}
 }
 
 void
@@ -155,6 +166,7 @@ dv_window_focus(struct dv_window *w)
 {
 	struct dv_window	*prev = w->session->desktop.focused;
 
+	dv_layout_focus(w);
 	w->session->desktop.focused = w;
 	dv_window_raise(w);
 	if (prev != w)
@@ -167,6 +179,7 @@ dv_window_focus_noraise(struct dv_window *w)
 {
 	struct dv_window	*prev = w->session->desktop.focused;
 
+	dv_layout_focus(w);
 	w->session->desktop.focused = w;
 	if (prev != w)
 		dv_silkie_focus(w->session, prev);
@@ -184,14 +197,13 @@ dv_window_find(struct dv_session *s, unsigned id)
 	return (NULL);
 }
 
-struct dv_window *
-dv_window_open(struct dv_session *s, const char *cmd, char *const *cmd_argv,
-    int snap, const char *cwd)
+static dv_window *
+spawn_window(dv_session *s, const char *cmd, char *const *cmd_argv,
+    int snap, const char *cwd, const dv_geom *geom = nullptr)
 {
 	struct dv_desktop	*d = &s->desktop;
 	struct dv_window	*w;
 	unsigned		 id;
-	int			 first;
 
 	id = dv_desktop_next_window_id(d);
 	if (id == 0)
@@ -202,7 +214,6 @@ dv_window_open(struct dv_session *s, const char *cmd, char *const *cmd_argv,
 	w->session = s;
 	w->pty_fd = -1;
 	w->pipe_fd = -1;
-	first = TAILQ_EMPTY(&d->windows);
 
 	if (cmd != NULL && cmd[0] != '\0')
 		dv_strlcpy(w->cmd, cmd, sizeof w->cmd);
@@ -213,18 +224,9 @@ dv_window_open(struct dv_session *s, const char *cmd, char *const *cmd_argv,
 	dv_strlcpy(w->title, w->cmd, sizeof w->title);
 	if (cwd != NULL)
 		dv_strlcpy(w->cwd, cwd, sizeof w->cwd);
-	if (cmd_argv != NULL) {		/* remembered for save/restore */
-		int	i;
-
-		for (i = 0; cmd_argv[i] != NULL; i++) {
-			size_t	l = strlen(cmd_argv[i]) + 1;
-
-			if (w->cmdv_len + l > sizeof w->cmdv)
-				break;
-			memcpy(w->cmdv + w->cmdv_len, cmd_argv[i], l);
-			w->cmdv_len += (unsigned)l;
-		}
-	}
+	if (cmd_argv != nullptr)
+		for (auto arg = cmd_argv; *arg != nullptr; arg++)
+			dv_buf_append(&w->cmdv, *arg, strlen(*arg) + 1);
 
 	/*
 	 * Every window is a framed float, cascaded onto the backdrop --
@@ -232,7 +234,10 @@ dv_window_open(struct dv_session *s, const char *cmd, char *const *cmd_argv,
 	 */
 	w->framed = 1;
 	w->zoomed = 0;
-	if (snap >= 1 && snap <= DV_SNAP_COUNT)
+	if (geom != nullptr) {
+		w->geom = *geom;
+		w->framed = !s->tmux;
+	} else if (snap >= 1 && snap <= DV_SNAP_COUNT)
 		dv_snap_geom(d->cols, d->rows, snap, 1, &w->geom);
 	else
 		dv_window_default_geom(d, &w->geom);
@@ -243,16 +248,39 @@ dv_window_open(struct dv_session *s, const char *cmd, char *const *cmd_argv,
 
 	if (dv_pty_spawn(w, cmd, cmd_argv) != 0) {
 		dv_screen_free(&w->screen);
+		dv_buf_free(&w->cmdv);
 		free(w->notification_pending);
 	free(w);
 		return (NULL);
 	}
 
 	TAILQ_INSERT_TAIL(&d->windows, w, entry);
-	dv_window_focus(w);
-	if (first)
-		dv_window_banner(w);
 	return (w);
+}
+
+dv_window *
+dv_window_open(dv_session *s, const char *cmd, char *const *cmd_argv,
+    int snap, const char *cwd, bool restoring)
+{
+	bool first = TAILQ_EMPTY(&s->desktop.windows);
+	const auto &d = s->desktop;
+	dv_geom full = {0, 0, d.cols, d.rows - (d.rows > 1 ? 1u : 0u)};
+	auto *w = spawn_window(s, cmd, cmd_argv, snap, cwd, s->tmux ? &full : nullptr);
+	if (w != nullptr && !restoring) {
+		if (s->tmux) {
+			auto &desktop = s->desktop;
+			w->framed = 1;
+			if (snap >= 1 && snap <= DV_SNAP_COUNT)
+				dv_snap_geom(desktop.cols, desktop.rows, snap, 1, &w->geom);
+			else
+				dv_window_default_geom(&desktop, &w->geom);
+		}
+		dv_layout_add(w);
+		dv_window_focus(w);
+		if (first)
+			dv_window_banner(w);
+	}
+	return w;
 }
 
 struct dv_window *
@@ -260,34 +288,24 @@ dv_window_split(struct dv_window *w, int below, char *const *cmd_argv,
     const char *cwd)
 {
 	struct dv_session *s = w->session;
-	struct dv_geom original = w->geom, first, second;
-	struct dv_window *created;
-	int framed = dv_frame_fits(s->desktop.cols, s->desktop.rows);
-
-	/* A zoomed window divides the full desktop into two framed windows. */
-	if (w->zoomed) {
-		unsigned chrome = framed ? 2u : 0u;
-
-		original.cols -= chrome;
-		original.rows -= chrome;
-	}
-	if (!dv_split_geom(&original, framed, below, &first, &second))
+	struct dv_geom first, second;
+	if (!dv_layout_split_rect(w, below, &first, &second))
 		return (nullptr);
 	/* Spawn first: an exhausted PTY or failed fork leaves the original
 	 * window's geometry and zoom state unchanged. */
-	created = dv_window_open(s, nullptr, cmd_argv, 0,
-	    cwd != nullptr && cwd[0] != '\0' ? cwd : w->cwd);
+	auto *created = spawn_window(s, nullptr, cmd_argv, 0,
+	    cwd != nullptr && cwd[0] != '\0' ? cwd : w->cwd, &second);
 	if (created == nullptr)
 		return (nullptr);
-	dv_pointer_cancel(w);
-	dv_silkie_cancel_window(w);
-	w->zoomed = 0;
-	w->framed = created->framed = 1;
-	w->geom = w->saved = first;
-	created->geom = created->saved = second;
-	dv_window_set_pty_size(w);
-	dv_window_set_pty_size(created);
-	s->dirty = 1;
+	if (!s->tmux && w->zoomed && dv_layout_managed(w)) {
+		dv_layout_remove(w);
+		delete w->pane;
+		dv_layout_add(w);
+	}
+	created->pane = new dv_pane{};
+	created->pane->window = created;
+	dv_layout_insert(w, created, below);
+	dv_window_focus(created);
 	return (created);
 }
 
@@ -317,7 +335,8 @@ dv_window_close(struct dv_window *w)
 {
 	dv_agent_window_closed(w);
 	struct dv_desktop	*d = &w->session->desktop;
-	struct dv_window	*next;
+	bool focused = d->focused == w;
+	struct dv_window	*next = dv_layout_remove(w);
 
 	/*
 	 * Repaint the desktop after any close, including a window whose
@@ -329,6 +348,11 @@ dv_window_close(struct dv_window *w)
 	w->session->dirty = 1;
 	if (w->session->kill_confirm == w->id)
 		w->session->kill_confirm = 0;
+	if (w->session->join_source == w->id) {
+		w->session->join_source = 0;
+		w->session->switch_open = 0;
+	}
+	dv_pointer_cancel(w);
 	dv_silkie_reset_pane(w);	/* pty is still open; cancel reaches the program */
 	dv_pstatus_close(w);		/* and its status leaves the terminals */
 	{
@@ -350,19 +374,32 @@ dv_window_close(struct dv_window *w)
 	dv_kitty_close(w);
 	dv_silkie_free_window(w);
 	dv_buf_free(&w->host_out);
+	dv_buf_free(&w->cmdv);
 	TAILQ_REMOVE(&d->windows, w, entry);
-	if (d->focused == w) {
+	if (focused) {
 		struct dv_window	*it;
 
-		next = nullptr;
-		TAILQ_FOREACH(it, &d->windows, entry)
-			next = it;
+		if (next == nullptr && !w->session->destroying)
+			TAILQ_FOREACH(it, &d->windows, entry)
+				if (!it->hidden && !it->aside &&
+				    (next == nullptr || it->z >= next->z))
+					next = it->tab != nullptr ? it->tab->active : it;
 		d->focused = next;
 		if (next != nullptr)
 			dv_window_raise(next);
-		dv_window_report_focus(next);
-		dv_silkie_push(w->session);
 	}
+	if (!w->session->destroying) {
+		dv_layout_reflow(w->session);
+		if (focused) {
+			dv_window_report_focus(next);
+			if (next != nullptr) {
+				dv_window_apply_pointer(next);
+				dv_window_apply_cursor_color(next);
+			}
+			dv_silkie_push(w->session);
+		}
+	}
+	delete w->pane;
 	free(w->notification_pending);
 	free(w);
 }

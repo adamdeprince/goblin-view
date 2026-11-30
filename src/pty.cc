@@ -42,9 +42,21 @@ dv_pty_resize(struct dv_window *w)
 	if (w->pty_fd < 0)
 		return;
 	d = &w->session->desktop;
-	fill_winsize(&ws, w->lcols, w->lrows, d->xpixel, d->ypixel);
+	fill_winsize(&ws, w->screen.cols, w->screen.rows, w->screen.flow & 4 ? d->ypixel : d->xpixel,
+	    w->screen.flow & 4 ? d->xpixel : d->ypixel);
+	struct winsize previous{};
+	bool changed = ioctl(w->pty_fd, TIOCGWINSZ, &previous) < 0 || memcmp(&ws, &previous, sizeof ws);
 	if (ioctl(w->pty_fd, TIOCSWINSZ, &ws) < 0)
 		dv_log("TIOCSWINSZ: %s", strerror(errno));
+	else if (changed) dv_window_report_size(w);
+}
+
+void
+dv_display_preference_changed(dv_window *w)
+{
+	pid_t foreground = w->pty_fd >= 0 ? tcgetpgrp(w->pty_fd) : -1;
+	if (foreground > 0) kill(-foreground, SIGWINCH);
+	dv_window_report_size(w);
 }
 
 int
@@ -58,7 +70,8 @@ dv_pty_spawn(struct dv_window *w, const char *cmd, char *const *cmd_argv)
 	char		*argv_shell[3];
 	char *const	*av;
 
-	fill_winsize(&ws, w->lcols, w->lrows, d->xpixel, d->ypixel);
+	fill_winsize(&ws, w->screen.cols, w->screen.rows, w->screen.flow & 4 ? d->ypixel : d->xpixel,
+	    w->screen.flow & 4 ? d->xpixel : d->ypixel);
 	const std::string agent_socket = dv_agent_path(w->session);
 	pid = forkpty(&fd, NULL, NULL, &ws);
 	if (pid < 0) {

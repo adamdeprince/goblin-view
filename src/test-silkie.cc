@@ -495,8 +495,8 @@ test_recompute(void)
 	dv_silkie_recompute(&s, TAILQ_FIRST(&peers));
 	if (strcmp(s.silk_ext, "tablet-pointer.1,display.1,caps.1") != 0)
 		fail("ext is the selectors any peer listed, plus caps");
-	if (strcmp(s.silk_format, "24,32,100,64,200") != 0 ||
-	    strcmp(s.silk_media, "d,f,t,s") != 0 || s.silk_tablet_caps != 1)
+	if (strcmp(s.silk_format, "24,32,100,64,200,201") != 0 ||
+	    strcmp(s.silk_media, "d") != 0 || s.silk_tablet_caps != 1)
 		fail("media are the intersection; vector and HDR are offered whatever is attached");
 	if (!silk.view.vector || !silk.view.hdr || ghost.view.vector || ghost.view.hdr)
 		fail("each terminal is known for what it takes itself");
@@ -521,8 +521,7 @@ test_recompute(void)
 	dv_silkie_program(&w, q, strlen(q));
 	drain(&w, rd, buf, sizeof buf, &n);
 	if (!has(buf, "op=cap") || !has(buf, "ext=tablet-pointer.1,display.1,caps.1") ||
-	    !has(buf, "format=24,32,100,64,200") || !has(buf, "media=d,f,t,s") ||
-	    has(buf, "media=d,f,t,s,g"))
+	    !has(buf, "format=24,32,100,64,200") || !has(buf, "media=d:") || has(buf, "media=d,"))
 		fail("a caps query answers with what can be shown on every terminal");
 	if (dv_silkie_gfx_ok(&s, 32, 0, 'g') || dv_silkie_gfx_ok(&s, 200, 0, 'g'))
 		fail("a medium the intersection dropped is refused");
@@ -2827,7 +2826,7 @@ test_packed(void)
 	said(&w, rd);
 	osc(&w, "caps;v=1:op=query:id=5");
 	out = said(&w, rd);
-	if (out.find("format=24,32,100,64,200,8,16,301,302,304,308,516,401,402,404,408,"
+	if (out.find("format=24,32,100,64,200,201,8,16,301,302,304,308,516,401,402,404,408,"
 	    "316,632,664") == std::string::npos)
 		fail("programs are offered packed formats, decoded here if need be");
 	dv_silkie_free_peer(&a);
@@ -3537,6 +3536,45 @@ test_medium64(void)
 	win_free(&w, rd);
 }
 
+static void
+test_svg_and_flow()
+{
+	dv_session s;
+	dv_window w;
+	int rd = -1;
+	session_init(&s);
+	win_init(&w,&s,1,0,0,1);
+	TAILQ_INSERT_TAIL(&s.desktop.windows,&w,entry);
+	s.desktop.gfx = 1;
+	if (!pipe_to(&w,&rd)) { fail("SVG test PTY"); return; }
+	std::string svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 1'>"
+	    "<rect width='2' height='1' fill='#123456'/></svg>";
+	const auto data = b64(svg);
+	put(&w,"\033_Ga=q,e=T,f=201,i=89;\033\\");
+	put(&w,"\033_Ga=q,f=201,i=90,m=1;"+data.substr(0,16)+"\033\\");
+	if (image_of(&w,90)) fail("a partial SVG query does not allocate an image");
+	put(&w,"\033_Gm=0;"+data.substr(16)+"\033\\");
+	put(&w,"\033_Ga=T,f=201,i=91;"+data+"\033\\");
+	put(&w,"\033_Ga=q,f=201,i=92;"+b64("<!DOCTYPE svg>"+svg)+"\033\\");
+	put(&w,"\033_Ga=q,f=201,i=93,s=2;"+data+"\033\\");
+	auto replies=said(&w,rd);
+	for (auto expected : {"i=89,e=T,f=201;OK","i=90;OK","i=91;OK","i=92;EINVAL","i=93;EINVAL"})
+		if (replies.find(expected)==std::string::npos) fail(expected);
+	if (image_of(&w,90) || rgba_of(&w,91)!=std::string("\x12\x34\x56\xff\x12\x34\x56\xff",8))
+		fail("SVG fallback renders the original image at its intrinsic size");
+	dv_kitty_free(&w); dv_kitty_close(&w);
+	w.lcols=8; w.lrows=3;
+	dv_screen_resize(&w.screen,8,3);
+	put(&w,"\033[2J\033[Habcdefghi");
+	osc(&w,"flow;v=1:op=set:inline=down:line=left");
+	if (w.screen.cols!=3 || w.screen.rows!=8 || w.screen.cells[8].ch!='i')
+		fail("flow change rewraps a soft-wrapped logical line without losing text");
+	osc(&w,"flow;v=1:op=set:inline=right:line=down");
+	if (w.screen.cr!=1 || w.screen.cc!=1 || w.screen.cells[8].ch!='i')
+		fail("horizontal layout restores the soft-wrapped cursor and line");
+	dv_silkie_free_session(&s); win_free(&w,rd);
+}
+
 int
 main(void)
 {
@@ -3570,6 +3608,7 @@ main(void)
 	test_precision();
 	test_feature_query();
 	test_medium64();
+	test_svg_and_flow();
 	if (failed) {
 		fprintf(stderr, "test-silkie: FAILED\n");
 		return (1);

@@ -1,7 +1,7 @@
 # Odin Seat
 
-A terminal multiplexer with overlapping windows and an Alt-tap menu, not
-tmux's tiled panes. Start it with `odin-seat`. It runs best in
+A terminal multiplexer with overlapping windows, optional tmux-style tiled
+panes, and an Alt-tap menu. Start it with `odin-seat`. It runs best in
 **Ghostty**: Alt-tap via the kitty keyboard protocol, cell pixels via
 XTWINOPS / mode 2048, kitty graphics on the wire. It runs anywhere a
 terminal does, and so do the programs in it that draw: a picture reaches
@@ -11,7 +11,7 @@ to one with sixel, and coloured half-block cells to one with none of
 these (GNOME Terminal). See **Pictures on any terminal** below. Inner VT will be
 libghostty-vt; multiplexer-side image id remap still tracks `~/dev/tmux`.
 
-Windows overlap on a stippled backdrop, each in its own frame. Open
+In desktop mode, windows overlap on a stippled backdrop. Open
 places a new framed window on top; selecting one raises it. Menu `R`
 then `M` moves, `R` resizes, `P` `1-9` snaps, an arrow sends the window to
 that half of the desktop, and the **mouse** does the
@@ -19,7 +19,7 @@ same: click to select and raise, drag the frame to move, drag the
 bottom-right corner to resize, and the wheel scrolls the window under the
 pointer as a native terminal would: the mouse event to an app that wants
 it, arrow keys to a pager on the alternate screen, and the window's own
-scrollback at a shell prompt. Each window is its own terminal emulator
+scrollback at a shell prompt. Each pane is its own terminal emulator
 whose state the server keeps, so you can **detach and reattach** like
 tmux and mosh. Inner VT is a small original parser; libghostty-vt can
 replace it later.
@@ -81,9 +81,9 @@ sudo apt install odin-seat              # supported Debian-family releases
 
 ## Build
 
-C++23, a C11 compiler for the vector rasterizer, zlib, and HarfBuzz with
-`pkg-config` to find it (`libharfbuzz-dev` on Debian, `brew install
-harfbuzz pkgconf` on a Mac). Host is Ghostty. Independent implementation,
+C++23, a C11 compiler for the vector rasterizer, zlib, HarfBuzz, librsvg, Expat, and json-c with
+`pkg-config` to find it (`libharfbuzz-dev librsvg2-dev libexpat1-dev libjson-c-dev` on Debian, `brew install
+harfbuzz librsvg json-c pkgconf` on a Mac). Host is Ghostty. Independent implementation,
 with one exception written down in `docs/CLEANROOM.md`.
 
 ```
@@ -99,6 +99,7 @@ window can use.
 
 ```
 odin-seat                          # attach, creating a session if needed
+odin-seat --tmux                   # start or switch the session to tmux mode
 odin-seat new-session -d -x 132 -y 43 -- sleep 30
 odin-seat new-window -- htop        # open a window (inside a session too)
 odin-seat split-window -- htop      # divide the focused window; open on the right
@@ -157,6 +158,34 @@ Run `odin-seat` from inside a window and it talks to the current session
 instead of nesting a new one, so `odin-seat new-window` or `odin-seat list-windows`
 there act on the desktop you are in.
 
+## Tmux mode
+
+`odin-seat --tmux` starts or switches the attached session to tmux mode.
+Each window fills the workspace and has its own tiled panes. The status line
+shows the window numbers and marks the active window with `*`.
+Tap Alt (or press Ctrl-\) to summon the usual Odin Seat menu.
+Menu `G` switches modes at any time, as does
+`odin-seat set-mode [-s session] tmux|desktop|toggle`. The mode belongs to
+the session, so all its attached clients see the switch. Detach and reattach
+with `odin-seat` to pick up the current mode.
+
+| After Ctrl-B | Action |
+| --- | --- |
+| `c` | Open a new window |
+| `%` / `"` | Split the active pane to the right / below |
+| Arrow keys / `o` | Focus a neighboring pane / cycle through panes |
+| Ctrl-arrow / Alt-arrow | Resize the pane by one / five cells |
+| `n` / `p` / `l` | Next / previous / last window |
+| `0`–`9` / `w` | Select a numbered window / open the pane list |
+| `z` | Toggle pane zoom |
+| `x` / `&` | Confirm closing a pane / the entire window |
+| `[` / `]` | Copy mode / paste the mark |
+| `d` / `?` | Detach / open help |
+| Ctrl-B | Send Ctrl-B to the active pane |
+
+Use `list-windows` to see stable pane IDs and the `tab=N` window
+number for each pane in tmux mode.
+
 ## Keys
 
 The first window opens with a few lines of instruction painted inside
@@ -181,19 +210,33 @@ select all or none, `L` lay the selected windows out together. The menu box spel
 asks for a `y`/`n` before it closes everything. Esc or a second tap
 cancels, and the letter never has to wait for the menu to be read.
 
-Menu `E`, then `R` or `B`, splits the focused window to the right or below.
-Only that window is divided; the other windows keep their places. Both halves
-remain ordinary overlapping windows, and repeated splits divide the selected
-half. A window too small for two frames and a content cell in each is left
-unchanged. Splitting a zoomed window divides the full desktop.
-The command is `split-window [-h|-v] [-s session] [-w number] [-- program ...]`:
-`-h` opens on the right (the default), and `-v` opens below.
+Tap Alt, then press `%` to split the focused pane to the right or `"` to
+split below. These shortcuts and Menu `E`, then `R` or `B`, work in either mode.
+The same keys apply when the focused pane is alone in its window.
+Closing a pane gives its space to its neighbors.
+`split-pane [-h|-v] [-s session] [-w pane] [-- program ...]` does the same
+from a shell. `-h` opens to the right by default, and `-v` opens below.
+The command fails if the pane is too small to divide. In desktop mode,
+splitting a zoomed pane gives the resulting pair a full-size floating window.
 
-Menu `K` asks before force-killing an unresponsive window's foreground job and
-shell with `SIGKILL`. Unsaved work in those programs is lost. The command
-`kill-window [-s session] [-w number]` closes a window normally; add `-f` to
-force-kill it without a prompt. Closing or splitting a window does not rearrange
-its neighbors. Window lists, rendering and descriptor polling grow with use;
+In the overlapping desktop, Menu `P` promotes the focused pane to its own
+floating window. Menu `J` moves the focused pane's whole window into another
+window. Press `R` to put it to the right or `B` to put it below, then pick the
+target pane. The equivalent commands are `break-pane [-w pane]` and
+`join-pane [-h|-v] [-w source-pane] -t target-pane`. Both accept `-s session`.
+Pane IDs and the programs running in them carry through both operations.
+
+In either mode, hold Alt and drag with the left mouse button to move one pane.
+Drop near an edge of another pane to split that pane on that side. Drop on
+the desktop backdrop to give the pane its own floating window, or on the
+status row in tmux mode to give it its own tmux window. Drag a shared pane
+border with the left mouse button to resize the adjacent panes.
+
+Logging out of a shell closes its pane. To close it yourself, tap Alt and
+press `C`, or run `kill-pane [-s session] [-w number]`. Menu `K` asks before
+force-killing the pane's foreground job and shell with `SIGKILL`.
+`kill-pane -f` force-kills the pane from a script. Unsaved work in those
+programs is lost. Window lists, rendering and descriptor polling grow with use;
 available operating-system resources determine capacity.
 
 If the display gets garbled, tap Alt then `F` to repaint this terminal's
@@ -207,9 +250,8 @@ case-insensitive unless the pattern has a capital, `n`/`N` repeat), and
 `y` copies the selection to the system clipboard and keeps it as the
 mark that `T` pastes into a window. `q` leaves.
 
-`1`-`9` select the first nine windows; the mouse selects any, and you
-can open as many as you like. `docs/keys.md` has the full Odin Seat
-design, most of which is not wired up yet.
+`1`-`9` select panes by ID in the overlapping desktop. The mouse can select
+any visible pane. See `docs/keys.md` for more keys.
 
 Drag inside a window to select text; releasing copies it to the system
 clipboard. Double-click a title bar to rename that window. Menu `I` chooses an input method (Romaji, US-International,
@@ -272,9 +314,7 @@ picture covers there the cells it covers everywhere. An HDR picture
 it goes as the same records in the smaller size, its root group scaling
 everything to that, so the terminal still draws it sharp; an edit of an
 element reaches every terminal as it is, and an edit of the root group
-sends a terminal holding the scene scaled the whole scene again. Only a
-GPU surface, which is a token and not pixels, goes as it is, placed
-fitted to its cells for the terminal to scale. A
+sends a terminal holding the scene scaled the whole scene again. A
 terminal that shows sixel has no placements to layer: the window's
 pictures are blended into one canvas, at their pixel offsets and `z`,
 and the sixels are cut from that, with a cell that has text keeping its
@@ -316,12 +356,7 @@ fall back to text themselves. A strictly black-and-white client (`-m`)
 is never drawn cell pictures.
 
 A child may transmit its pixels by any kitty medium -- inline (direct),
-a file, a temp file, or POSIX shared memory -- and all are accepted. What
-odin-seat hands the host is the `ODIN_SEAT_KITTY_MEDIUM` tunable
-(`shm`, `tempfile`, `file`, or `direct`), defaulting to shared memory so
-a large image does not bloat the escape stream; set it to `direct` when
-the terminal is reached across a link where a local file or shm would not
-be, such as a nested ssh session.
+a file, a temp file, or POSIX shared memory -- and all are accepted. Odin reads those media on the child’s machine and sends the image bytes inline to each terminal over its existing connection.
 
 What a program is offered is decided per session: if any attached client
 can show images (by either protocol), programs may draw, and a client
@@ -411,10 +446,26 @@ handed to it and its answer routed back to the window that asked.
   rectangles (DECCARA, DECSACE), OSC 66 text sizing, unscroll
   (`CSI n + T`), clear-into-scrollback (`CSI 22 J`), and XTSAVE/XTRESTORE
   of private modes (`CSI ? Pm s` / `r`).
-- **Silkie** (OSC 777 `caps`, `depth`, `display`, `font`, `frame`, `gesture`,
-  `haptic`, `ink`, `latency`, `scroll`, `tablet-pointer`): odin-seat
-  answers these itself. A selector is offered only when odin-seat can
-  carry it and an attached terminal listed it. Frames have no length
+- **Pair programming** uses Silkie’s `keyboard-participants.1` reports. A
+  paired pointer can select an Odin window for its keyboard while another pair
+  keeps working in a different window. An application that subscribes receives
+  participant IDs. An ordinary application receives its requested keyboard and
+  mouse input. Tagged tablet, touch, gesture and scroll reports use the same IDs.
+  Pair the devices in Silkie on the machine where they are connected.
+- **Desktop integration over SSH** uses `actions.1`, `selection.1`, `speech.1`
+  and `a11y.1`. The focused window can subscribe to menu commands and publish
+  text for Copy. Windows can publish accessible text ranges, graphics, editor
+  views and speech. Odin translates window coordinates and IDs in both
+  directions. Silkie on the attached terminal provides the native interface.
+- **Writing direction** uses `flow.1`. An application can choose its inline and
+  line axes, query its logical PTY size and set reading-order links on cells.
+  Display replies also carry the attached terminal’s appearance, contrast,
+  language and display identification fields when available.
+- **Static SVG images** use Kitty format `f=201`. Odin can send the SVG
+  document to a compatible terminal or render it for a display that needs
+  pixels. The image data travels inline on the display connection.
+- **Other Silkie selectors** include `caps`, `depth`, `display`, `font`, `frame`,
+  `gesture`, `haptic`, `ink`, `latency`, `scroll` and `tablet-pointer`. Frames have no length
   limit of their own. A contact stays with the window it started on,
   translated into that window's cells. Picture formats are whatever
   every attached terminal shares, except the formats odin-seat decodes

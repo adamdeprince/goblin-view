@@ -29,6 +29,8 @@
  * keeps the windows apart, and are uploaded to any other that shows them.
  */
 
+#include "svg.hpp"
+#include "silkie_access.hpp"
 #include "dv.hpp"
 #include "silkie.hpp"
 
@@ -182,7 +184,7 @@ cmd_malformed(const char *c, size_t n)
 /* What a value of f is. */
 enum {
 	FK_NONE, FK_RGB, FK_RGBA, FK_PNG, FK_IDX8, FK_IDX16, FK_GRAY, FK_565,
-	FK_PAL, FK_G16, FK_10A2, FK_16A, FK_F64, FK_VEC
+	FK_PAL, FK_G16, FK_10A2, FK_16A, FK_F64, FK_VEC, FK_SVG
 };
 
 static int
@@ -202,6 +204,7 @@ fmt_kind(long f)
 	case 664: return (FK_16A);
 	case 64: return (FK_F64);
 	case 200: return (FK_VEC);
+	case 201: return (FK_SVG);
 	}
 	return (FK_NONE);
 }
@@ -234,6 +237,7 @@ int
 dv_kitty_fmt_bit(long f)
 {
 	switch (f) {
+	case 201: return (DV_FMT_SVG);
 	case 301: return (DV_FMT_G1);
 	case 302: return (DV_FMT_G2);
 	case 304: return (DV_FMT_G4);
@@ -921,6 +925,11 @@ dv_kimage_rgba(const struct dv_kimage *im, unsigned char **rgba, unsigned *w,
 	std::vector<unsigned char>	 raw;
 	size_t				 np;
 
+	if (im->svg) {
+		*w = im->wpx; *h = im->hpx;
+		*rgba = dv_svg_raster(im->svg, *w, *h);
+		return *rgba != nullptr;
+	}
 	if (im->vscene != nullptr || f == 64) {
 		/* Drawn here, or brought down to eight bits, at its own size. */
 		if (im->gpu || im->wpx == 0 || im->hpx == 0)
@@ -999,6 +1008,7 @@ image_pixels(struct dv_kimage *im)
 	unsigned char	hdr[32];
 	size_t		got;
 
+	if (im->svg) return;
 	im->wpx = im->hpx = 0;
 	if (im->gpu) {
 		if (sv > 0 && vv > 0) {
@@ -1072,6 +1082,9 @@ struct dv_vfont {
 
 /* Per window: its fonts, and requests whose chunks are still arriving. */
 struct dv_vwin {
+	std::string svg_query; // Original a=q controls and partial direct payload.
+	long svg_query_id = 0;
+
 	std::vector<struct dv_vfont>	 fonts;
 	int				 v_active = 0;
 	long				 v_id = 0, v_q = 0;
@@ -1905,6 +1918,8 @@ scene_render(const struct dv_vscene *sc, struct dv_buf *out)
 static void
 scene_free(struct dv_window *w, struct dv_kimage *im)
 {
+	dv_svg_free(im->svg);
+	im->svg = nullptr;
 	if (im->vscene != nullptr && im->vscene->doc != nullptr) {
 		vector_doc_free(im->vscene->doc);
 		im->vscene->doc = nullptr;
@@ -2460,6 +2475,7 @@ place_geometry(struct dv_window *w, const struct dv_kimage *im,
 	p->off_y = q->Y > 0 ? (unsigned)q->Y : 0;
 	sw = p->sw ? p->sw : 10.0 * cw;	/* unknown pixels: a modest default */
 	sh = p->sh ? p->sh : 5.0 * ch;
+	if (w->screen.flow & 4) { std::swap(sw,sh); std::swap(cw,ch); }
 	if (q->c > 0 && q->r > 0) {
 		p->cols = (unsigned)q->c;
 		p->rows = (unsigned)q->r;
@@ -3329,6 +3345,16 @@ image_check(struct dv_kimage *im)
 	std::vector<unsigned char>	raw;
 	int				zed = strstr(im->fmt, "o=z") != nullptr;
 
+	if (k == FK_SVG) {
+		unsigned width = key_val(im->fmt, strlen(im->fmt), 's', 0);
+		unsigned height = key_val(im->fmt, strlen(im->fmt), 'v', 0);
+		if (key_present(im->fmt,strlen(im->fmt),'s') != key_present(im->fmt,strlen(im->fmt),'v') ||
+		    (key_present(im->fmt,strlen(im->fmt),'s') && (!width || !height)) ||
+		    !image_raw(im, &raw) || !(im->svg = dv_svg_load(raw.data(), raw.size(), width, height)))
+			return "EINVAL:invalid static SVG or dimensions";
+		im->wpx = width; im->hpx = height;
+		return nullptr;
+	}
 	if (k != FK_IDX8 && k != FK_IDX16 && k != FK_GRAY && k != FK_565 &&
 	    k != FK_PAL && !fmt_deep(f))
 		return (nullptr);
@@ -3539,6 +3565,40 @@ dv_kitty_apc(struct dv_window *w, const unsigned char *cap, size_t len)
 	m = key_val(c, clen, 'm', 0);
 	q = key_val(c, clen, 'q', 0);
 
+	// A query owns its own reassembly and must never create or replace an image.
+	if (w->vwin && !w->vwin->svg_query.empty()) {
+		auto &pending = w->vwin->svg_query;
+		if (!key_present(c,clen,'a') && !key_present(c,clen,'f') &&
+		    (!key_present(c,clen,'i') || id==w->vwin->svg_query_id)) {
+			pending.append(data,dlen);
+			if (m == 1) return;
+			std::string complete;
+			complete.swap(pending);
+			dv_kitty_apc(w,reinterpret_cast<const unsigned char *>(complete.data()), complete.size());
+			return;
+		}
+		pending.clear();
+	}
+	if (act == 'q' && m == 1 && key_val(c,clen,'f',32)==201 && !key_present(c,clen,'e') &&
+	    key_chr(c,clen,'t','d')=='d') {
+		auto *vw = vwin(w);
+		// Drop the first chunk’s m=1 so the assembled query is final.
+		vw->svg_query="G";
+		for (std::string_view keys(c,clen); !keys.empty();) {
+			auto end = keys.find(',');
+			auto key = keys.substr(0,end);
+			if (!key.starts_with("m=")) {
+				if (vw->svg_query.size()>1) vw->svg_query+=',';
+				vw->svg_query+=key;
+			}
+			if (end==keys.npos) break;
+			keys.remove_prefix(end+1);
+		}
+		vw->svg_query+=';'; vw->svg_query.append(data,dlen);
+		vw->svg_query_id=id;
+		return;
+	}
+
 	/* The chunks of a=v and a=e need not say so again. */
 	if (w->vwin != nullptr) {
 		struct dv_vwin	*vw = w->vwin;
@@ -3621,8 +3681,17 @@ dv_kitty_apc(struct dv_window *w, const unsigned char *cap, size_t len)
 			if (!dv_silkie_gfx_ok(w->session, f, G, (int)med) ||
 			    !fmt_takes_E(f, E) || (E != 0 && med == 'g'))
 				reply(w, id ? id : 1, 0, "EINVAL");
-			else
-				reply(w, id ? id : 1, 0, "OK");
+			else if (f == 201) {
+				dv_kimage probe{};
+				capture_fmt(&probe, c, clen);
+				const char *error = nullptr;
+				if (med == 'd') dv_buf_append(&probe.data, data, dlen);
+				else error = read_medium(&probe.data, med, data, dlen, S, O);
+				if (!error) error = image_check(&probe);
+				reply(w, id ? id : 1, 0, error ? error : "OK");
+				dv_svg_free(probe.svg);
+				dv_buf_free(&probe.data);
+			} else reply(w, id ? id : 1, 0, "OK");
 		}
 		return;
 	case 'd':
@@ -3771,6 +3840,7 @@ dv_kitty_apc(struct dv_window *w, const unsigned char *cap, size_t len)
 			return;
 		}
 	}
+	dv_access_image_changed(w, im->child_id);
 	im->done = 1;
 	im->gen++;
 	image_pixels(im);
@@ -3916,167 +3986,20 @@ dv_kitty_virtual_id(struct dv_window *w, unsigned child_id)
 	return (w->screen.kpl->contains(id) ? id : 0);
 }
 
-/* Which medium to hand the host, from ODIN_SEAT_KITTY_MEDIUM: shm (the
- * default), tempfile, file, or direct. Shared memory and a temp file are
- * removed by the host after it reads them; a plain file is not. */
-static char
-emit_medium_choice(void)
-{
-	const char	*e = getenv("ODIN_SEAT_KITTY_MEDIUM");
-
-	if (e == nullptr || e[0] == '\0')
-		return ('s');
-	if (e[0] == 'd' || e[0] == 'i')		/* direct / inline */
-		return ('d');
-	if (e[0] == 'f')			/* file */
-		return ('f');
-	if (e[0] == 't')			/* temp file */
-		return ('t');
-	return ('s');				/* shm / shared / anything else */
-}
-
-/* A t=f file is not deleted by the host, so unlink ours ourselves once a
- * later transmit shows the host has long since read it. */
-static void
-defer_unlink(const char *path)
-{
-	static char	ring[16][256];
-	static int	head;
-
-	if (ring[head][0] != '\0')
-		unlink(ring[head]);
-	snprintf(ring[head], sizeof ring[head], "%s", path);
-	head = (head + 1) % 16;
-}
-
-/*
- * Write the raw payload to the chosen out-of-band medium and return its
- * name (POSIX shm) or path (file) for the escape's base64 payload, plus
- * the medium char actually used. Returns 'd' -- send the bytes inline --
- * on 'direct', empty input, or any failure, so an image always gets out.
- */
-static char
-emit_medium(char want, const unsigned char *raw, size_t rawlen, char *name,
-    size_t namecap)
-{
-	static unsigned	ctr;
-	int		fd;
-
-	if (want == 'd' || rawlen == 0)
-		return ('d');
-	if (want == 's') {
-		void	*m;
-
-		snprintf(name, namecap, "/gv%u_%u", (unsigned)getpid(), ++ctr);
-		fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
-		if (fd < 0)
-			return ('d');
-		if (ftruncate(fd, (off_t)rawlen) < 0) {
-			close(fd);
-			shm_unlink(name);
-			return ('d');
-		}
-		m = mmap(NULL, rawlen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		close(fd);
-		if (m == MAP_FAILED) {
-			shm_unlink(name);
-			return ('d');
-		}
-		memcpy(m, raw, rawlen);
-		munmap(m, rawlen);
-		return ('s');
-	}
-	{					/* file or temp file */
-		const char	*tmp = getenv("TMPDIR");
-		ssize_t		 wr;
-
-		if (tmp == nullptr || tmp[0] == '\0')
-			tmp = "/tmp";
-		snprintf(name, namecap, "%s/gv%u_%u.kitty", tmp,
-		    (unsigned)getpid(), ++ctr);
-		fd = open(name, O_CREAT | O_WRONLY | O_EXCL, 0600);
-		if (fd < 0)
-			return ('d');
-		wr = write(fd, raw, rawlen);
-		close(fd);
-		if (wr < 0 || (size_t)wr != rawlen) {
-			unlink(name);
-			return ('d');
-		}
-		if (want == 'f')		/* the host will not delete it */
-			defer_unlink(name);
-		return (want == 'f' ? 'f' : 't');
-	}
-}
-
-/*
- * Transmit a placement to the host: its image's pixels under the
- * placement's id, then a virtual placement of its cell size and source
- * rectangle. The pixels travel by the medium ODIN_SEAT_KITTY_MEDIUM
- * selects (shared memory by default, so large images do not bloat the
- * escape stream), falling back to inline direct data. The placeholder
- * cells the compositor paints then select which part shows where.
- */
+/* The terminal may be across an SSH or serial connection. Send image bytes inline. */
 static int
 image_emit(struct dv_kimage *im, unsigned hid, struct dv_buf *out)
 {
 	char			 hdr[200];
-	int			 n, sent = 0;
-	char			 medium = emit_medium_choice();
+	int			 n;
 
 	if (im->vscene != nullptr && im->data.len == 0)
 		scene_render(im->vscene, &im->data);
 	if (!im->done || im->data.len == 0)
 		return (0);
 
-	if (im->gpu) {
-		n = snprintf(hdr, sizeof hdr, "\033_Ga=t,i=%u,%s%st=g,q=2;",
-		    hid, im->fmt, im->fmt[0] ? "," : "");
-		if (n > 0)
-			dv_buf_append(out, hdr, (size_t)n);
-		dv_buf_append(out, im->data.data, im->data.len);
-		dv_buf_append(out, "\033\\", 2);
-		sent = 1;
-	} else if (medium != 'd') {			/* out-of-band: shm / file */
-		unsigned char	*raw = (unsigned char *)malloc(im->data.len);
-
-		if (raw != nullptr) {
-			size_t	rawlen = b64_decode((const char *)im->data.data,
-			    im->data.len, raw, im->data.len);
-			char	name[256];
-			char	used = rawlen ? emit_medium(medium, raw, rawlen,
-			    name, sizeof name) : 'd';
-
-			if (used != 'd') {
-				struct dv_buf	nb;
-
-				memset(&nb, 0, sizeof nb);
-				b64_encode((const unsigned char *)name,
-				    strlen(name), &nb);
-				/*
-				 * S, the bytes that are the image: a shared
-				 * memory object is as large as the pages that
-				 * hold it, and what follows the data in the
-				 * last of them is not data. Pixels are counted
-				 * off by their width and height and never
-				 * minded; a vector scene is text to its end,
-				 * and was refused for the padding.
-				 */
-				n = snprintf(hdr, sizeof hdr,
-				    "\033_Ga=t,i=%u,%s%st=%c,S=%zu,q=2;", hid,
-				    im->fmt, im->fmt[0] ? "," : "", used, rawlen);
-				if (n > 0)
-					dv_buf_append(out, hdr, (size_t)n);
-				dv_buf_append(out, nb.data, nb.len);
-				dv_buf_append(out, "\033\\", 2);
-				dv_buf_free(&nb);
-				sent = 1;
-			}
-			free(raw);
-		}
-	}
-
-	if (!sent) {				/* inline direct data, chunked */
+	if (im->gpu) return 0; // Legacy saved images can contain a machine-local handle.
+	{
 		size_t	off = 0;
 		int	first = 1;
 
@@ -4929,7 +4852,8 @@ pack_build(struct dv_kimage *im, const struct pack_profile *pr,
 	whole = !pr->gray && pr->bits[0] >= 8 && pr->bits[1] >= 8 &&
 	    pr->bits[2] >= 8 && pr->scw == 0 &&
 	    (!dv_kitty_fmt_gamut(f0) || G == 0 || pr->wg);
-	if (im->vscene != nullptr && !pr->vector) {
+	if (im->svg && (pr->packed & DV_FMT_SVG) && whole) return;
+	if ((im->vscene != nullptr && !pr->vector) || im->svg) {
 		/*
 		 * A terminal that cannot draw a scene is sent it drawn: by
 		 * the rasterizer here, at the size it shows it, so it is as
@@ -4937,7 +4861,7 @@ pack_build(struct dv_kimage *im, const struct pack_profile *pr,
 		 */
 		w = pr->scw != 0 ? dv_scale_size(im->wpx, pr->cw, pr->scw) : im->wpx;
 		h = pr->scw != 0 ? dv_scale_size(im->hpx, pr->ch, pr->sch) : im->hpx;
-		px = w != 0 && h != 0 ? scene_raster(im, w, h) : nullptr;
+		px = im->svg ? dv_svg_raster(im->svg, w, h) : (w && h ? scene_raster(im, w, h) : nullptr);
 		if (px == nullptr) {
 			k->fmt = "-";
 			return;
@@ -5236,7 +5160,8 @@ dv_kitty_transmit(struct dv_window *w, const struct dv_kplace *p,
 		return;
 	if (!image_emit_for(im, p->dv_id, out, v))
 		return;
-	place_emit(im, p, out, v, depth == UINT32_MAX ? p->depth : depth);
+	auto physical = dv_physical_placement(*p,w->screen.flow,w->lcols,w->lrows);
+	place_emit(im, &physical, out, v, depth == UINT32_MAX ? p->depth : depth);
 }
 
 void
@@ -5245,7 +5170,8 @@ dv_kitty_replace(struct dv_window *w, const struct dv_kplace *p,
 {
 	if (!p->used)
 		return;
-	place_emit(&w->kimg->at(p->img), p, out, v, depth);
+	auto physical = dv_physical_placement(*p,w->screen.flow,w->lcols,w->lrows);
+	place_emit(&w->kimg->at(p->img), &physical, out, v, depth);
 }
 
 void

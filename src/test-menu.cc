@@ -2079,12 +2079,7 @@ test_scene_drawn(void)
 			fail("one that does not is sent what eight bits show of them");
 	}
 
-	/*
-	 * Handed over in shared memory, which is what a terminal is given
-	 * unless told otherwise, an image goes with its size in bytes (S): the
-	 * object is as large as the pages holding it, and a scene is text to
-	 * its end, so a terminal reading the padding too refuses the scene.
-	 */
+	// A legacy shm preference still sends the complete scene across the terminal stream.
 	{
 		struct dv_view		 shared{};
 		const std::string	 records = "p id=1 d=M0,0L16,0L16,32L0,32Z fill=#ff0000\n";
@@ -2095,12 +2090,8 @@ test_scene_drawn(void)
 		put("\033_Ga=t,f=200,i=8,s=32,v=32,q=2;" + b64(records) + "\033\\");
 		put("\033[1;1H\033_Ga=p,i=8,p=1,z=-1,C=1,q=2\033\\");
 		show(&shared);
-		if (keys.find("t=s,S=" + std::to_string(records.size()) + ",") == std::string::npos)
-			fail("an image in shared memory is sent with the size of its data");
-		if (!px.empty() && px[0] == '/')
-			shm_unlink(px.c_str());		/* no terminal here to take it */
-		else
-			fail("and names the object it is in");
+		if (px != records || keys.find("t=s") != std::string::npos)
+			fail("scene records travel inline across the link");
 		dv_view_free(&shared);
 		setenv("ODIN_SEAT_KITTY_MEDIUM", "direct", 1);
 	}

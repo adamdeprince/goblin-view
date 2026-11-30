@@ -11,6 +11,7 @@
 #include "dv.hpp"
 #include "silkie.hpp"
 
+#include <charconv>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -22,7 +23,7 @@
 #define KITTY_LEFT_ALT		57443u
 #define KITTY_RIGHT_ALT		57449u
 #define KITTY_FIRST_MOD		57441u
-#define KITTY_LAST_MOD		57452u
+#define KITTY_LAST_MOD		57454u
 #define KITTY_FUNCTIONAL	57344u
 
 #define MOD_SHIFT	1u
@@ -464,7 +465,7 @@ key_to_pty(unsigned code, unsigned shifted, unsigned mods, unsigned text,
 	size_t		n = 0;
 	int		c, rc;
 
-	if (final == 'u' && code >= KITTY_FUNCTIONAL) {
+	if (final == 'u' && code >= KITTY_FUNCTIONAL && code <= KITTY_LAST_MOD) {
 		unsigned	mc;
 		int		mf;
 
@@ -545,6 +546,80 @@ key_to_pty(unsigned code, unsigned shifted, unsigned mods, unsigned text,
 	if (code > 0 && code < 0x110000)
 		return (n + utf8_encode(code, out + n));
 	return (0);
+}
+
+/* A participant frame contains exactly one complete kitty key. Its associated
+ * text may be arbitrarily long (for example, a composed input string). */
+bool
+dv_decode_participant_key(std::string_view report, dv_key &k, std::string &text,
+    std::string_view &text_field)
+{
+	if (report.size() < 3 || !report.starts_with("\033["))
+		return false;
+	k = {};
+	k.final = report.back();
+	if (!k.final || !strchr("u~ABCDEFHPQSZ", k.final))
+		return false;
+	report.remove_prefix(2);
+	report.remove_suffix(1);
+	unsigned field = 0;
+	size_t sub = 0;
+	k.code = 1;
+	k.type = 1;
+	for (;;) {
+		size_t sep = report.find_first_of(";:");
+		auto part = report.substr(0, sep);
+		unsigned value = 0;
+		if (!part.empty()) {
+			auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), value);
+			if (error != std::errc{} || end != part.data() + part.size())
+				return false;
+		}
+		if (field == 0) {
+			if (value > 0x10ffff || sub > 2)
+				return false;
+			if (sub == 0 && !part.empty()) k.code = value;
+			if (sub == 1) k.shifted = value;
+			if (sub == 2) k.base = value;
+		} else if (field == 1) {
+			if (sub > 1 || (sub == 1 && (value < 1 || value > 3)))
+				return false;
+			if (sub == 1) k.type = value;
+			else k.mods = value ? value - 1 : 0;
+		} else {
+			if (part.empty() || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
+				return false;
+			unsigned char utf8[4]; // maximum length of a Unicode scalar
+			text.append(reinterpret_cast<char *>(utf8), utf8_encode(value, utf8));
+			if (sub == 0) {
+				k.ntext = 1;
+				k.text[0] = value;
+			}
+		}
+		if (sep == report.npos)
+			break;
+		char delimiter = report[sep];
+		report.remove_prefix(sep + 1);
+		if (delimiter == ':')
+			++sub;
+		else {
+			sub = 0;
+			if (++field > 2)
+				return false;
+			if (field == 2)
+				text_field = report;
+		}
+	}
+	if (k.type != 3)
+		k.nlegacy = key_to_pty(k.code, k.shifted, k.mods, k.text[0], k.final, k.legacy);
+	// Keep all associated text when the ordinary terminal encoding uses it.
+	bool printable = k.final == 'u' && (k.code < KITTY_FUNCTIONAL || k.code > KITTY_LAST_MOD)
+	    && k.code != 9 && k.code != 13 && k.code != 27 && k.code != 127;
+	if (k.type != 3 && printable && !text.empty() && (!(k.mods & MOD_CTRL) || ctrl_byte(k.code) < 0)) {
+		if (k.mods & MOD_ALT) text.insert(0, 1, '\033');
+	} else
+		text.assign(reinterpret_cast<const char *>(k.legacy), k.nlegacy);
+	return true;
 }
 
 /*
@@ -908,6 +983,12 @@ parse_one(struct dv_host *h, struct dv_host_ev *ev)
 				mi++;
 			else
 				break;
+		}
+		/* A button or wheel used with Alt held is a mouse chord. The
+		 * release should reach the application without opening the menu. */
+		if (h->alt_down && (!(m[0] & 32) || (m[0] & 3) != 3)) {
+			h->alt_chord = 1;
+			m[0] |= 8;
 		}
 		ev->type = DV_HEV_MOUSE;
 		ev->mcode = m[0];

@@ -8,6 +8,7 @@
 #include "notification_route.hpp"
 #include "pointer_coordinates.hpp"
 #include "silkie.hpp"
+#include "silkie_access.hpp"
 
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -139,10 +140,14 @@ static void handle_pointer(struct dv_peer *, const goblin::pointer::Message &);
 static void
 peer_close(struct dv_peer *p)
 {
+	if (p->session != nullptr && p->session->drag_peer == p)
+		dv_layout_cancel_drag(p->session);
 	dv_agent_detach(p);
 	pointer_cancel_peer(p);
 	dv_kitty_peer_gone(p);
 	dv_silkie_ink_peer_gone(p);
+	dv_silkie_release_actions(p);
+	dv_participants_detach(p);
 	if (p->session != NULL && p->display) {
 		p->display = 0;
 		refresh_gfx(p->session);
@@ -153,11 +158,31 @@ peer_close(struct dv_peer *p)
 	TAILQ_REMOVE(&dv_srv->peers, p, entry);
 	dv_silkie_free_peer(p);
 	dv_view_free(&p->view);
+	delete p->tmux_keys;
+	delete p->pointer_contacts;
+	delete p->pointer_devices;
 	dv_buf_free(&p->agent_input);
 	dv_conn_free(&p->conn);
 	if (p->fd >= 0)
 		close(p->fd);
 	free(p);
+}
+
+static void
+close_session(dv_session *s)
+{
+	dv_peer *p;
+	TAILQ_FOREACH(p, &dv_srv->peers, entry) {
+		if (p->session != s)
+			continue;
+		dv_conn_send(&p->conn, DV_MSG_EXIT, nullptr, 0);
+		dv_agent_detach(p);
+		dv_silkie_release_actions(p);
+		dv_participants_detach(p);
+		p->session = nullptr;
+		p->display = 0;
+	}
+	dv_session_destroy(s);
 }
 
 /*
@@ -219,6 +244,7 @@ recalculate_size(struct dv_session *s)
 	if (sz.ypixel == 0)
 		sz.ypixel = DV_DEFAULT_YPIXEL;
 	dv_desktop_resize(&s->desktop, sz);
+	dv_layout_reflow(s);
 	{
 		struct dv_window	*w;
 
@@ -718,7 +744,8 @@ handle_osc_reply(struct dv_peer *p, unsigned char *payload, size_t len)
                 w = dv_window_find(s, result.window);
                 if (w && w->pty_fd >= 0) {
                     if (result.focus) {
-                        w->hidden = w->aside = 0;
+                        w->aside = 0;
+                        dv_layout_show(w, true);
                         focus_window(s, w);
                     }
                     if (result.deliver) dv_window_pty_send(w, result.bytes.data(), result.bytes.size());
@@ -954,6 +981,7 @@ compose_send(struct dv_session *s)
 			dv_conn_flush(&p->conn);
 		}
 		free(frame);
+		dv_access_paint(p, n > 0);
 	}
 	free(desk);
 }
@@ -970,10 +998,8 @@ focus_window(struct dv_session *s, struct dv_window *w)
 	if (w == nullptr)
 		return;
 	TAILQ_FOREACH(it, &s->desktop.windows, entry) {
-		if (it != w && it->zoomed) {
-			dv_desktop_apply_unzoom(it);
-			dv_window_set_pty_size(it);
-		}
+		if (it != w && it->zoomed && (!s->tmux || it->tab == w->tab))
+			dv_layout_zoom(it, false);
 	}
 	dv_window_focus(w);
 	/* The host's pointer shape and cursor colour follow focus. */
@@ -1023,9 +1049,14 @@ refresh_gfx(struct dv_session *s)
 static void
 attach_peer(struct dv_peer *p, struct dv_session *s)
 {
+	if (p->session != nullptr && p->session->drag_peer == p)
+		dv_layout_cancel_drag(p->session);
 	dv_silkie_ink_peer_gone(p);
+	dv_silkie_release_actions(p);
+	dv_participants_detach(p);
 	p->session = s;
 	p->display = 1;
+	p->tmux_prefix = false;
 	dv_agent_attach(p);
 	refresh_gfx(s);
 	refresh_focus(s);
@@ -1103,6 +1134,12 @@ forward_mouse(struct dv_window *w, int x, int y, unsigned code, int press,
 	int	iy = w->geom.y + (framed ? 1 : 0);
 	int	raw_lx = x - ix + 1 + (int)w->ox;
 	int	raw_ly = y - iy + 1 + (int)w->oy;
+	auto logical = dv_flow_logical(w->screen.flow, w->lcols, w->lrows, raw_lx-1, raw_ly-1);
+	raw_lx = logical.first + 1;
+	raw_ly = logical.second + 1;
+	if (w->screen.flow & 4) { std::swap(subx, suby); std::swap(host_cw, host_ch); }
+	if ((w->screen.flow & 1) && subx >= 0) subx = int(host_cw)-1-subx;
+	if ((w->screen.flow & 2) && suby >= 0) suby = int(host_ch)-1-suby;
 	int	lx = raw_lx;
 	int	ly = raw_ly;
 	char	buf[64];
@@ -1123,6 +1160,7 @@ forward_mouse(struct dv_window *w, int x, int y, unsigned code, int press,
 		unsigned		 cw = d->xpixel ? d->xpixel : DV_DEFAULT_XPIXEL;
 		unsigned		 chh = d->ypixel ? d->ypixel : DV_DEFAULT_YPIXEL;
 
+		if (w->screen.flow & 4) std::swap(cw, chh);
 		/* A position outside the window reports the edge it crossed. */
 		if (subx >= 0 && raw_lx != lx)
 			subx = raw_lx < lx ? 0 :
@@ -1206,6 +1244,143 @@ scroll_window(struct dv_window *w, int up)
 	return (dv_screen_scroll(&w->screen, up ? 3 : -3));
 }
 
+static dv_geom
+pane_bounds(const dv_window *w)
+{
+	auto rect = w->geom;
+	bool framed = dv_window_framed(w);
+	rect.cols = dv_frame_cols(&rect, framed);
+	rect.rows = dv_frame_rows(&rect, framed);
+	return rect;
+}
+
+struct pane_drop {
+	dv_window *target = nullptr;
+	dv_geom edge = {};
+	const char *label = "Release over another pane to move it";
+	bool below = false;
+	bool before = false;
+	bool separate = false;
+};
+
+static pane_drop
+pane_drop_at(dv_window *source, int x, int y)
+{
+	pane_drop drop;
+	auto *s = source->session;
+	auto *target = window_at(s, x, y);
+	if (target == nullptr) {
+		drop.separate = !s->tmux || y < 0 || (unsigned)y >= s->desktop.rows - 1;
+		if (drop.separate)
+			drop.label = "Release to move pane to its own window";
+		return drop;
+	}
+	if (target == source)
+		return drop;
+
+	auto rect = pane_bounds(target);
+	double u = ((int64_t)x - rect.x + 0.5) / rect.cols;
+	double v = ((int64_t)y - rect.y + 0.5) / rect.rows;
+	drop.below = std::min(v, 1 - v) < std::min(u, 1 - u);
+	drop.before = (drop.below ? v : u) < 0.5;
+	drop.target = target;
+	drop.edge = rect;
+	if (drop.below) {
+		drop.edge.y += drop.before ? 0 : rect.rows - 1;
+		drop.edge.rows = 1;
+		drop.label = drop.before ? "Release to place pane above target" :
+		    "Release to place pane below target";
+	} else {
+		drop.edge.x += drop.before ? 0 : rect.cols - 1;
+		drop.edge.cols = 1;
+		drop.label = drop.before ? "Release to place pane left of target" :
+		    "Release to place pane right of target";
+	}
+	return drop;
+}
+
+static bool
+handle_pane_drag(dv_peer *p, dv_session *s, int x, int y, unsigned code, bool press)
+{
+	if (s->drag != DV_DRAG_PANE && s->drag != DV_DRAG_DIVIDER)
+		return false;
+	if ((s->drag_peer != nullptr && s->drag_peer != p) || (code & 64))
+		return true;
+	if (code & 256) {
+		dv_layout_cancel_drag(s);
+		return true;
+	}
+	if (!press && ((code & 3) == 1 || (code & 3) == 2))
+		return true;
+	if (press && (!(code & 32) || (code & 3) != 0))
+		return true;
+	if (s->drag == DV_DRAG_DIVIDER) {
+		auto *branch = s->drag_divider;
+		int64_t pointer = branch->below ? y : x;
+		auto delta = pointer - s->grab_dx - dv_layout_divider_edge(branch);
+		dv_layout_resize_divider(s, branch, delta);
+		if (!press)
+			dv_layout_cancel_drag(s);
+		return true;
+	}
+
+	auto *w = dv_window_find(s, s->drag_win);
+	if (w == nullptr) {
+		dv_layout_cancel_drag(s);
+		return true;
+	}
+	auto drop = pane_drop_at(w, x, y);
+	if (press) {
+		s->pane_drop_edge = drop.edge;
+		s->pane_drop_label = drop.label;
+		redraw(s);
+		return true;
+	}
+	dv_layout_cancel_drag(s);
+	bool moved = false;
+	if (drop.target != nullptr) {
+		moved = dv_layout_move_pane(w, drop.target, drop.below, drop.before);
+		if (!moved)
+			s->layout_notice = "This pane is too small for a split";
+	} else if (drop.separate) {
+		auto rect = pane_bounds(w);
+		if (!s->tmux) {
+			rect.x = x - s->grab_dx;
+			rect.y = y - s->grab_dy;
+		}
+		moved = dv_layout_break(w, &rect);
+	}
+	if (moved)
+		focus_window(s, w);
+	return true;
+}
+
+void
+dv_flow_resize(dv_window *w)
+{
+	dv_window_set_pty_size(w);
+}
+
+void
+dv_mouse_focus(dv_window *w)
+{
+	auto *s = w->session;
+	if (dv_cfg.click_raises)
+		focus_window(s, w);
+	else {				/* click-raises = no: focus, keep the stacking */
+		struct dv_window	*it;
+
+		TAILQ_FOREACH(it, &s->desktop.windows, entry)
+			if (it != w && it->zoomed && (!s->tmux || it->tab == w->tab))
+				dv_layout_zoom(it, false);
+		dv_window_focus_noraise(w);
+		dv_window_apply_pointer(w);
+		dv_window_apply_cursor_color(w);
+		flush_host_out(w);
+		redraw(s);
+	}
+}
+
 /*
  * A mouse event in the peer's viewport-local 1-based coordinates. Left
  * drag on the frame moves, on the corner resizes, in the body selects
@@ -1260,9 +1435,13 @@ handle_mouse(struct dv_peer *p, struct dv_session *s, unsigned vx,
 		return;
 	}
 	if (s->menu_open || s->quit_confirm || s->kill_confirm || s->input_mode == DV_IN_SPLIT || s->help_open || s->xfer_prompt ||
-	    s->switch_open || s->copy_open)
+	    s->switch_open || s->copy_open) {
+		dv_layout_cancel_drag(s);
 		return;			/* overlays own the screen */
+	}
 
+	if (handle_pane_drag(p, s, x, y, code, press))
+		return;
 	if (wheel) {
 		/*
 		 * Scroll the window under the pointer, or the focused one when
@@ -1306,7 +1485,22 @@ handle_mouse(struct dv_peer *p, struct dv_session *s, unsigned vx,
 			s->drag = 0;
 			return;
 		}
-		if (s->drag == DV_IN_MOVE) {
+		if ((s->drag == DV_IN_MOVE || s->drag == DV_IN_RESIZE) &&
+		    dv_layout_managed(w)) {
+			auto rect = dv_layout_frame(w);
+			if (s->drag == DV_IN_MOVE) {
+				rect.x = std::max(0, x - s->grab_dx);
+				rect.y = std::max(0, y - s->grab_dy);
+				rect.cols = std::min(rect.cols,
+				    (unsigned)std::max(1, (int)s->desktop.cols - rect.x));
+				rect.rows = std::min(rect.rows,
+				    (unsigned)std::max(1, (int)s->desktop.rows - rect.y));
+			} else {
+				rect.cols = std::max(1, x - rect.x + 1);
+				rect.rows = std::max(1, y - rect.y + 1);
+			}
+			dv_layout_place(w, rect);
+		} else if (s->drag == DV_IN_MOVE) {
 			int	framed = dv_window_framed(w);
 			int	chrome = framed ? 2 : 0;
 			int	ox = w->geom.x, oy = w->geom.y;
@@ -1390,24 +1584,33 @@ handle_mouse(struct dv_peer *p, struct dv_session *s, unsigned vx,
 		return;
 
 	w = window_at(s, x, y);
+	if (button == 0 && (code & (4 | 8 | 16)) == 8 && w != nullptr) {
+		auto rect = pane_bounds(w);
+		s->drag = DV_DRAG_PANE;
+		s->drag_win = w->id;
+		s->drag_peer = p->display ? p : nullptr;
+		s->grab_dx = x - rect.x;
+		s->grab_dy = y - rect.y;
+		s->layout_notice = nullptr;
+		s->pane_drop_edge = {};
+		s->pane_drop_label = pane_drop_at(w, x, y).label;
+		redraw(s);
+		return;
+	}
+	if (button == 0 && (code & (4 | 8 | 16)) == 0) {
+		auto *branch = dv_layout_divider_at(s, w, x, y);
+		if (branch != nullptr) {
+			s->drag = DV_DRAG_DIVIDER;
+			s->drag_win = w != nullptr ? w->id : 0;
+			s->drag_peer = p->display ? p : nullptr;
+			s->drag_divider = branch;
+			s->grab_dx = (branch->below ? y : x) - dv_layout_divider_edge(branch);
+			return;
+		}
+	}
 	if (w == nullptr)
 		return;			/* backdrop */
-	if (dv_cfg.click_raises)
-		focus_window(s, w);
-	else {				/* click-raises = no: focus, keep the stacking */
-		struct dv_window	*it;
-
-		TAILQ_FOREACH(it, &s->desktop.windows, entry)
-			if (it != w && it->zoomed) {
-				dv_desktop_apply_unzoom(it);
-				dv_window_set_pty_size(it);
-			}
-		dv_window_focus_noraise(w);
-		dv_window_apply_pointer(w);
-		dv_window_apply_cursor_color(w);
-		flush_host_out(w);
-		redraw(s);
-	}
+	dv_mouse_focus(w);
 
 	if (button == 0) {
 		int		framed = dv_window_framed(w);
@@ -1462,10 +1665,11 @@ handle_mouse(struct dv_peer *p, struct dv_session *s, unsigned vx,
 			s->drag = DV_IN_RESIZE;
 			s->drag_win = w->id;
 		} else if (border) {
+			auto rect = dv_layout_frame(w);
 			s->drag = DV_IN_MOVE;
 			s->drag_win = w->id;
-			s->grab_dx = x - fx;
-			s->grab_dy = y - fy;
+			s->grab_dx = x - rect.x;
+			s->grab_dy = y - rect.y;
 		} else if (w->screen.mouse && !(code & 4)) {
 			s->drag = DV_DRAG_FORWARD;	/* app wants the mouse */
 			s->drag_win = w->id;
@@ -1478,6 +1682,7 @@ handle_mouse(struct dv_peer *p, struct dv_session *s, unsigned vx,
 			s->drag = DV_DRAG_SELECT;
 			s->drag_win = w->id;
 			s->sel_win = w->id;
+			dv_silkie_clear_selection(w);
 			s->sel_ax = s->sel_cx = sx;
 			s->sel_ay = s->sel_cy = sy;
 			s->sel_active = 1;
@@ -1488,6 +1693,35 @@ handle_mouse(struct dv_peer *p, struct dv_session *s, unsigned vx,
 	}
 	if (w->screen.mouse)
 		forward_mouse(w, x, y, code, 1, subx, suby, host_cw, host_ch);
+}
+
+void
+dv_participant_mouse_fallback(dv_peer *p, dv_participant &person, dv_window *w,
+    int x, int y, int subx, int suby, unsigned code, bool press, bool content, unsigned steps)
+{
+	auto *s = p->session;
+	int cw = p->tty.xpixel ? p->tty.xpixel : DV_DEFAULT_XPIXEL;
+	int ch = p->tty.ypixel ? p->tty.ypixel : DV_DEFAULT_YPIXEL;
+	if (content && w->screen.mouse && s->participant_drag != person.id) {
+		if ((code & 32) && w->screen.mouse != 1003 &&
+		    !(w->screen.mouse == 1002 && person.buttons))
+			return;
+		for (unsigned i = 0; i < ((code & 64) ? steps : 1); ++i)
+			forward_mouse(w, x, y, code, press, subx, suby, cw, ch);
+		return;
+	}
+	if ((code & 64) && content && !w->screen.mouse) {
+		if ((code & 3) < 2)
+			while (steps--)
+				if (scroll_window(w, !(code & 1))) s->dirty = 1;
+		return;
+	}
+	// Desktop decorations and the shared text selection have one owner.
+	if (s->drag && s->participant_drag != person.id)
+		return;
+	handle_mouse(p, s, std::max(1, x - p->view.vx + 1),
+	    std::max(1, y - p->view.vy + 1), code, press, 1, person.px, person.py);
+	s->participant_drag = s->drag ? person.id : 0;
 }
 
 void
@@ -1724,6 +1958,9 @@ win_local(struct dv_window *w, int x, int y, int *sx, int *sy)
 
 	*sx = x - (w->geom.x + (framed ? 1 : 0)) + (int)w->ox;
 	*sy = y - (w->geom.y + (framed ? 1 : 0)) + (int)w->oy;
+	auto pos = dv_flow_logical(w->screen.flow,w->lcols,w->lrows,*sx,*sy);
+	*sx = pos.first;
+	*sy = pos.second;
 }
 
 static void
@@ -1767,18 +2004,22 @@ b64_encode(const unsigned char *in, size_t n, struct dv_buf *out)
  * blanks per line are dropped, and rows are joined with newlines.
  */
 namespace gp = goblin::pointer;
-static int pointer_device(struct dv_peer *p, int id)
+static int pointer_device(struct dv_peer *p, uint64_t participant, int id)
 {
-    static int next = 1;
-    for (int i=0;i<p->pointer_device_count;++i) if (p->pointer_host_device[i]==id) return p->pointer_app_device[i];
-    if (p->pointer_device_count==64 || next==0x7fffffff) return -1;
-    const int at=p->pointer_device_count++;
-    p->pointer_host_device[at]=id; p->pointer_app_device[at]=next++;
-    return p->pointer_app_device[at];
+    static unsigned next = 1;
+    if (!p->pointer_devices) p->pointer_devices = new std::map<std::pair<uint64_t, int>, int>;
+    auto [it, inserted] = p->pointer_devices->try_emplace(std::pair(participant, id));
+    if (inserted) {
+        if (next > INT_MAX) dv_fatal("pointer device IDs exhausted");
+        it->second = next++;
+    }
+    return it->second;
 }
 static gp::Message pointer_local(struct dv_peer *p, struct dv_window *w, gp::Message m)
 {
-    m.device=pointer_device(p,m.device);
+    m.device = pointer_device(p, m.participant, m.device);
+    if (m.participant)
+        m.participant = w->screen.silk_participants ? dv_participant_pointer(p, m.participant, nullptr) : 0;
     const bool frame=dv_window_framed(w);
     const unsigned cw=p->tty.xpixel ? p->tty.xpixel : DV_DEFAULT_XPIXEL;
     const unsigned ch=p->tty.ypixel ? p->tty.ypixel : DV_DEFAULT_YPIXEL;
@@ -1789,6 +2030,13 @@ static gp::Message pointer_local(struct dv_peer *p, struct dv_window *w, gp::Mes
     // Gesture translation is a vector: scale it but do not translate its origin.
     m.dx=gp::window_coordinate(m.dx,0,0,0,cw,aw);
     m.dy=gp::window_coordinate(m.dy,0,0,0,ch,ah);
+    auto [lx,ly] = dv_flow_logical(w->screen.flow,int64_t(w->lcols)*aw*gp::unit,
+        int64_t(w->lrows)*ah*gp::unit,m.x,m.y);
+    m.x = std::clamp<int64_t>(lx,-1073741823,1073741823);
+    m.y = std::clamp<int64_t>(ly,-1073741823,1073741823);
+    if (w->screen.flow & 4) std::swap(m.dx,m.dy);
+    if (w->screen.flow & 1) m.dx = -m.dx;
+    if (w->screen.flow & 2) m.dy = -m.dy;
     return m;
 }
 static void pointer_mouse(struct dv_peer *p, struct dv_window *w, const gp::Message &event, int buttons)
@@ -1815,7 +2063,8 @@ static void pointer_mouse(struct dv_peer *p, struct dv_window *w, const gp::Mess
 }
 static void pointer_cancel_peer(struct dv_peer *p)
 {
-    for (auto &c:p->pointer_contacts) if (c.used) {
+    if (!p->pointer_contacts) return;
+    for (auto &c:*p->pointer_contacts) if (c.used) {
         auto *w=p->session ? dv_window_find(p->session,c.window) : nullptr;
         if (w && c.epoch==w->pointer_epoch) {
             if (c.legacy==2) {
@@ -1833,15 +2082,18 @@ static void pointer_cancel_peer(struct dv_peer *p)
 }
 static void handle_pointer(struct dv_peer *p, const gp::Message &event)
 {
-    auto *s=p->session; if (!s || !p->display || pointer_device(p,event.device)<0) return;
+    auto *s=p->session; if (!s || !p->display) return;
     const unsigned cw=p->tty.xpixel ? p->tty.xpixel : DV_DEFAULT_XPIXEL;
     const unsigned ch=p->tty.ypixel ? p->tty.ypixel : DV_DEFAULT_YPIXEL;
     const int x=gp::cell_at(event.x,cw)+p->view.vx, y=gp::cell_at(event.y,ch)+p->view.vy;
     dv_pointer_capture *capture=nullptr, *unused=nullptr;
-    for (auto &c:p->pointer_contacts) {
+    if (!p->pointer_contacts) p->pointer_contacts = new std::vector<dv_pointer_capture>;
+    for (auto &c:*p->pointer_contacts) {
         if (!c.used) { if (!unused) unused=&c; continue; }
-        if (c.event.device==event.device && c.event.contact==event.contact && c.event.kind==event.kind) capture=&c;
+        if (c.event.participant==event.participant && c.event.device==event.device && c.event.contact==event.contact && c.event.kind==event.kind) capture=&c;
     }
+    if (!capture && !unused && event.phase == gp::Down)
+        unused = &p->pointer_contacts->emplace_back();
     auto *w=capture ? dv_window_find(s,capture->window) : window_at(s,x,y);
     if (capture && (!w || capture->epoch!=w->pointer_epoch)) { capture->used=0; return; }
     if (s->menu_open || s->quit_confirm || s->kill_confirm || s->input_mode == DV_IN_SPLIT || s->help_open || s->xfer_prompt || s->switch_open || s->copy_open || s->uni_open) {
@@ -1849,7 +2101,7 @@ static void handle_pointer(struct dv_peer *p, const gp::Message &event)
     }
     if (event.kind==gp::Gesture) {
         dv_window *first=nullptr,*second=nullptr;
-        for (auto &c:p->pointer_contacts) if (c.used && !c.legacy && c.event.kind==gp::Touch && c.event.device==event.device) {
+        for (auto &c:*p->pointer_contacts) if (c.used && !c.legacy && c.event.kind==gp::Touch && c.event.participant==event.participant && c.event.device==event.device) {
             if (c.event.contact==event.contact) first=dv_window_find(s,c.window);
             if (c.event.contact==event.peer) second=dv_window_find(s,c.window);
         }
@@ -1857,6 +2109,8 @@ static void handle_pointer(struct dv_peer *p, const gp::Message &event)
         if (!capture) w=first;
     }
     if (!w) return;
+    if (event.participant && event.phase == gp::Down && event.kind != gp::Gesture)
+        dv_participant_pointer(p, event.participant, w);
     const bool framed=dv_window_framed(w);
     const bool content=x>=w->geom.x+int(framed) && y>=w->geom.y+int(framed)
         && x<w->geom.x+int(framed)+int(w->geom.cols) && y<w->geom.y+int(framed)+int(w->geom.rows);
@@ -1884,9 +2138,9 @@ static void handle_pointer(struct dv_peer *p, const gp::Message &event)
         // A legacy mouse stream has one contact per touch device. Secondary
         // fingers cannot introduce unmatched extra presses in the child app.
         if (event.kind==gp::Touch && !w->screen.pointer_mode)
-            for (const auto &c:p->pointer_contacts)
+            for (const auto &c:*p->pointer_contacts)
                 if (c.used && c.legacy==1 && c.window==w->id && c.event.kind==gp::Touch
-                    && c.event.device==event.device && c.event.contact!=event.contact) return;
+                    && c.event.participant==event.participant && c.event.device==event.device && c.event.contact!=event.contact) return;
         if (!capture) capture=unused;
         if (!capture) return;
         capture->used=1; capture->window=w->id; capture->epoch=w->pointer_epoch;
@@ -2368,11 +2622,13 @@ size_from_args(int argc, char **argv, struct dv_size ident)
 {
 	int	i;
 
-	for (i = 1; i < argc; i++) {
+	for (i = 1; i < argc && argv[i][0] == '-' && strcmp(argv[i], "--") != 0; i++) {
 		if (strcmp(argv[i], "-x") == 0 && i + 1 < argc)
 			ident.cols = (unsigned)strtoul(argv[++i], NULL, 10);
 		else if (strcmp(argv[i], "-y") == 0 && i + 1 < argc)
 			ident.rows = (unsigned)strtoul(argv[++i], NULL, 10);
+		else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
+			i++;
 	}
 	if (ident.cols < 1)
 		ident.cols = 80;
@@ -2390,7 +2646,7 @@ session_name_from_args(int argc, char **argv, const char *def)
 {
 	int	i;
 
-	for (i = 1; i < argc; i++) {
+	for (i = 1; i < argc && strcmp(argv[i], "--") != 0; i++) {
 		if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
 			return (argv[i + 1]);
 	}
@@ -2402,9 +2658,12 @@ cmd_is_detached(int argc, char **argv)
 {
 	int	i;
 
-	for (i = 1; i < argc; i++) {
+	for (i = 1; i < argc && argv[i][0] == '-' && strcmp(argv[i], "--") != 0; i++) {
 		if (strcmp(argv[i], "-d") == 0)
 			return (1);
+		if (strcmp(argv[i], "-x") == 0 || strcmp(argv[i], "-y") == 0 ||
+		    strcmp(argv[i], "-s") == 0)
+			i++;
 	}
 	return (0);
 }
@@ -2590,11 +2849,13 @@ list_windows_text(struct dv_session *s)
 		return ((char *)b.data);
 	}
 	TAILQ_FOREACH(w, &s->desktop.windows, entry) {
+		std::string group = w->tab != nullptr && dv_layout_managed(w) ?
+		    " tab=" + std::to_string(w->tab->index) : "";
 		n = snprintf(line, sizeof line,
-		    "%s:%u: %s (%ux%u) %d,%d z=%d%s%s\n",
+		    "%s:%u: %s (%ux%u) %d,%d z=%d%s%s%s\n",
 		    s->name, w->id, w->title[0] ? w->title : w->cmd,
 		    w->geom.cols, w->geom.rows,
-		    w->geom.x, w->geom.y, w->z,
+		    w->geom.x, w->geom.y, w->z, group.c_str(),
 		    w->zoomed ? " zoomed" : "",
 		    s->desktop.focused == w ? " focused" : "");
 		if (n > 0 && w->hidden && (size_t)n < sizeof line) {
@@ -2618,10 +2879,17 @@ snap_window(struct dv_session *s, struct dv_window *w, int snap)
 {
 	struct dv_desktop	*d = &s->desktop;
 
-	if (w == nullptr || snap < 1 || snap > DV_SNAP_COUNT)
+	if (s->tmux || w == nullptr || snap < 1 || snap > DV_SNAP_COUNT)
 		return;
 	if (w->zoomed)
-		dv_desktop_apply_unzoom(w);
+		dv_layout_zoom(w, false);
+	if (dv_layout_managed(w)) {
+		dv_geom rect;
+		dv_snap_geom(d->cols, d->rows, snap, 0, &rect);
+		dv_layout_place(w, rect);
+		redraw(s);
+		return;
+	}
 	dv_snap_geom(d->cols, d->rows, snap, 1, &w->geom);
 	w->framed = 1;
 	w->zoomed = 0;
@@ -2668,12 +2936,14 @@ tile_windows(struct dv_session *s, int layout)
 	struct dv_desktop		*d = &s->desktop;
 	struct dv_window		*w;
 	std::vector<struct dv_window *>	 set, by_z;
+	std::unordered_set<dv_tab *>	 included;
 	size_t				 nsel = selected_count(s);
 
 	TAILQ_FOREACH(w, &d->windows, entry) {
 		if (w->aside || (nsel != 0 ? !w->selected : w->hidden))
 			continue;
-		set.push_back(w);
+		if (w->tab == nullptr || included.insert(w->tab).second)
+			set.push_back(w->tab != nullptr ? w->tab->active : w);
 	}
 	if (set.empty())
 		return;
@@ -2687,9 +2957,13 @@ tile_windows(struct dv_session *s, int layout)
 		int	framed;
 
 		w = set[i];
-		w->hidden = 0;			/* chosen by name, it shows */
+		dv_layout_show(w, true);
 		if (w->zoomed)
-			dv_desktop_apply_unzoom(w);
+			dv_layout_zoom(w, false);
+		if (dv_layout_managed(w)) {
+			dv_layout_place(w, frames[i]);
+			continue;
+		}
 		w->framed = 1;
 		framed = dv_frame_fits(d->cols, d->rows);
 		w->geom.x = frames[i].x;
@@ -2719,13 +2993,11 @@ begin_place(struct dv_session *s, int mode)
 {
 	struct dv_window	*w = s->desktop.focused;
 
-	if (w == NULL)
+	if (s->tmux || w == NULL)
 		return;
-	if (w->zoomed) {
-		dv_desktop_apply_unzoom(w);
-		dv_window_set_pty_size(w);
-	}
-	s->mode_saved = w->geom;
+	if (w->zoomed)
+		dv_layout_zoom(w, false);
+	s->mode_saved = dv_layout_managed(w) ? dv_layout_frame(w) : w->geom;
 	s->input_mode = mode;
 	redraw(s);
 }
@@ -2762,6 +3034,16 @@ nudge_or_grow(struct dv_session *s, int dx, int dy, int grow)
 	if (w == NULL)
 		return;
 	d = &s->desktop;
+	if (dv_layout_managed(w)) {
+		auto rect = dv_layout_frame(w);
+		if (grow)
+			dv_geom_grow(&rect, dx, dy, d->cols, d->rows, 0);
+		else
+			dv_geom_nudge(&rect, dx, dy, d->cols, d->rows, 0);
+		dv_layout_place(w, rect);
+		redraw(s);
+		return;
+	}
 	if (grow)
 		dv_geom_grow(&w->geom, dx, dy, d->cols, d->rows, w->framed);
 	else
@@ -2769,6 +3051,30 @@ nudge_or_grow(struct dv_session *s, int dx, int dy, int grow)
 	if (grow)
 		dv_window_set_pty_size(w);
 	redraw(s);
+}
+
+static void
+open_switch(dv_session *s)
+{
+	s->switch_open = 1;
+	s->switch_sel = 0;
+	s->switch_filter[0] = '\0';
+	redraw(s);
+}
+
+static void
+set_session_mode(dv_session *s, bool tmux)
+{
+	dv_peer *p;
+	TAILQ_FOREACH(p, &dv_srv->peers, entry)
+		if (p->session == s)
+			p->tmux_prefix = false;
+	s->layout_notice = nullptr;
+	if (s->join_source != 0)
+		s->switch_open = 0;
+	s->join_source = 0;
+	dv_layout_mode(s, tmux);
+	refresh_focus(s);
 }
 
 /* Keys while the switch-window list is up. */
@@ -2785,20 +3091,28 @@ switch_key(struct dv_session *s, const char *arg)
 		s->switch_sel = n - 1;
 	if (strcmp(arg, "esc") == 0 || strcmp(arg, "menu") == 0) {
 		s->switch_open = 0;
+		s->join_source = 0;
 	} else if (strcmp(arg, "enter") == 0) {
 		struct dv_window	*w = n > 0 && s->switch_sel < n ?
 		    dv_window_find(s, ids[s->switch_sel]) : nullptr;
 
 		s->switch_open = 0;
-		if (w != nullptr) {
-			w->hidden = 0;
+		if (s->join_source != 0) {
+			auto *source = dv_window_find(s, s->join_source);
+			s->join_source = 0;
+			if (dv_layout_join(source, w, s->join_below))
+				focus_window(s, source);
+			else
+				s->layout_notice = "Cannot join those panes in this layout";
+		} else if (w != nullptr) {
+			dv_layout_show(w, true);
 			focus_window(s, w);
 		}
 	} else if (strcmp(arg, "tab") == 0) {
 		struct dv_window	*w = n > 0 && s->switch_sel < n ?
 		    dv_window_find(s, ids[s->switch_sel]) : nullptr;
 
-		if (w != nullptr)		/* in or out of the selection */
+		if (w != nullptr && s->join_source == 0)
 			w->selected = !w->selected;
 	} else if (strcmp(arg, "up") == 0) {
 		if (s->switch_sel > 0)
@@ -2830,15 +3144,22 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 
 	if (arg == nullptr)
 		arg = "";
+	s->layout_notice = nullptr;
+	if (strcmp(arg, "esc") == 0 && dv_layout_cancel_drag(s))
+		return;
+	if (strcmp(arg, "menu") == 0)
+		dv_layout_cancel_drag(s);
 
 	if (s->title_edit) {	/* a menu action ends title editing */
 		s->title_edit = 0;
 		redraw(s);
 	}
 
-	/* The help box closes on any key. */
 	if (s->help_open) {
-		s->help_open = 0;
+		if (strcmp(arg, "up") == 0 || strcmp(arg, "down") == 0)
+			dv_help_scroll(s, arg[0] == 'd');
+		else
+			s->help_open = 0;
 		redraw(s);
 		return;
 	}
@@ -2859,11 +3180,23 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	 * a different window before the answer arrives. */
 	if (s->kill_confirm) {
 		struct dv_window *target = dv_window_find(s, s->kill_confirm);
+		bool force = !s->close_confirm;
+		bool whole_tab = s->close_tab_confirm;
 
 		s->kill_confirm = 0;
+		s->close_confirm = s->close_tab_confirm = false;
 		if ((strcmp(arg, "y") == 0 || strcmp(arg, "Y") == 0) && target != nullptr) {
-			dv_pty_kill(target);
-			dv_window_close(target);
+			if (whole_tab) {
+				auto *tab = target->tab;
+				struct dv_window *it, *next;
+				TAILQ_FOREACH_SAFE(it, &d->windows, entry, next)
+					if (it->tab == tab)
+						dv_window_close(it);
+			} else {
+				if (force)
+					dv_pty_kill(target);
+				dv_window_close(target);
+			}
 		}
 		redraw(s);
 		return;
@@ -2927,6 +3260,8 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	}
 
 	if (strcmp(arg, "menu") == 0) {
+		if (p != nullptr)
+			p->tmux_prefix = false;
 		if (s->menu_open)
 			s->menu_open = 0;
 		else {
@@ -2950,7 +3285,8 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 			s->menu_open = 0;
 			snap_window(s, w, dv_half_snap(dx, dy));
 			redraw(s);
-		}
+		} else if (s->tmux && w != nullptr)
+			focus_window(s, dv_layout_neighbor(w, dx, dy));
 		return;
 	}
 	if (strcmp(arg, "enter") == 0) {
@@ -2961,9 +3297,13 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	if (strcmp(arg, "esc") == 0) {
 		if ((s->input_mode == DV_IN_MOVE ||
 		    s->input_mode == DV_IN_RESIZE) && w != nullptr) {
-			w->geom = s->mode_saved;
-			dv_clamp_geom(d->cols, d->rows, dv_window_framed(w), &w->geom);
-			dv_window_set_pty_size(w);
+			if (dv_layout_managed(w))
+				dv_layout_place(w, s->mode_saved);
+			else {
+				w->geom = s->mode_saved;
+				dv_clamp_geom(d->cols, d->rows, dv_window_framed(w), &w->geom);
+				dv_window_set_pty_size(w);
+			}
 		}
 		s->input_mode = DV_IN_NORMAL;
 		s->menu_open = 0;
@@ -2998,7 +3338,7 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 			return;
 		}
 		if (letter == 'h' && w != nullptr) {
-			w->hidden = !w->hidden;
+			dv_layout_show(w, w->hidden);
 			s->input_mode = DV_IN_NORMAL;
 			redraw(s);
 			return;
@@ -3015,8 +3355,20 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	}
 	if (s->input_mode == DV_IN_SPLIT) {
 		s->input_mode = DV_IN_NORMAL;
-		if (w != nullptr && (letter == 'r' || letter == 'b'))
-			dv_window_split(w, letter == 'b', nullptr, nullptr);
+		if (w != nullptr && (letter == 'r' || letter == 'b') &&
+		    dv_window_split(w, letter == 'b', nullptr,
+		    p != nullptr ? p->cwd : nullptr) == nullptr)
+			s->layout_notice = "Cannot split this pane at its current size";
+		redraw(s);
+		return;
+	}
+	if (s->input_mode == DV_IN_JOIN) {
+		s->input_mode = DV_IN_NORMAL;
+		if (w != nullptr && (letter == 'r' || letter == 'b')) {
+			s->join_source = w->id;
+			s->join_below = letter == 'b';
+			open_switch(s);
+		}
 		redraw(s);
 		return;
 	}
@@ -3035,14 +3387,41 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	}
 
 	switch (letter) {
+	case 'g':
+		set_session_mode(s, !s->tmux);
+		redraw(s);
+		break;
+	case 'p':
+		if (w != nullptr && !s->tmux) {
+			if (dv_layout_break(w))
+				focus_window(s, w);
+			else
+				s->layout_notice = "This pane already has its own window";
+			redraw(s);
+		}
+		break;
+	case 'j':
+		if (w != nullptr && !s->tmux) {
+			s->input_mode = DV_IN_JOIN;
+			redraw(s);
+		}
+		break;
 	case 'e':
 		if (w != nullptr)
 			s->input_mode = DV_IN_SPLIT;
 		redraw(s);
 		break;
+	case '%': case '"':
+		if (w != nullptr && dv_window_split(w, letter == '"', nullptr,
+		    p != nullptr ? p->cwd : nullptr) == nullptr)
+			s->layout_notice = "Cannot split this pane at its current size";
+		redraw(s);
+		break;
 	case 'k':
-		if (w != nullptr)
+		if (w != nullptr) {
 			s->kill_confirm = w->id;
+			s->close_confirm = s->close_tab_confirm = false;
+		}
 		redraw(s);
 		break;
 	case 'f':	/* recover a damaged host display, including its images */
@@ -3062,15 +3441,12 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	case 'z':
 		if (w == NULL)
 			break;
-		if (w->zoomed)
-			dv_desktop_apply_unzoom(w);
-		else
-			dv_desktop_apply_zoom(w);
-		dv_window_set_pty_size(w);
+		dv_layout_zoom(w, !w->zoomed);
 		redraw(s);
 		break;
 	case 'r':
-		s->input_mode = DV_IN_REARRANGE;
+		if (!s->tmux)
+			s->input_mode = DV_IN_REARRANGE;
 		redraw(s);
 		break;
 	case 'u':
@@ -3100,10 +3476,10 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 		}
 		break;
 	case 'h':	/* hide the focused window; the next one on top takes focus */
-		if (w != nullptr) {
+		if (w != nullptr && !s->tmux) {
 			struct dv_window	*it, *next = nullptr;
 
-			w->hidden = 1;
+			dv_layout_show(w, false);
 			TAILQ_FOREACH(it, &d->windows, entry)
 				if (!it->hidden && !it->aside &&
 				    (next == nullptr || it->z > next->z))
@@ -3119,10 +3495,7 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 		}
 		break;
 	case 's':	/* the switch-window list */
-		s->switch_open = 1;
-		s->switch_sel = 0;
-		s->switch_filter[0] = '\0';
-		redraw(s);
+		open_switch(s);
 		break;
 	case 'b':	/* broadcast: typing goes to the selected windows, or every one */
 		s->broadcast = !s->broadcast;
@@ -3148,7 +3521,8 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 		break;
 	}
 	case 'l':	/* lay the selected windows out together */
-		s->input_mode = DV_IN_TILE;
+		if (!s->tmux)
+			s->input_mode = DV_IN_TILE;
 		redraw(s);
 		break;
 	case 'i':
@@ -3169,6 +3543,8 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 				continue;
 			if (p != nullptr && p->display && q != p)
 				continue;
+			if (s->drag_peer == q)
+				dv_layout_cancel_drag(s);
 			dv_conn_send(&q->conn, DV_MSG_EXIT, NULL, 0);
 			dv_agent_detach(q);
 			q->display = 0;
@@ -3184,18 +3560,23 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	}
 	case '?':	/* help: the keys, the mouse, the Ghostty setup */
 		s->help_open = 1;
+		s->help_top = 0;
 		redraw(s);
 		break;
 	case 'q':	/* quit odin-seat: ask first, then tear the server down */
 		s->quit_confirm = 1;
 		redraw(s);
 		break;
-	case '1': case '2': case '3': case '4': case '5':
+	case '0': case '1': case '2': case '3': case '4': case '5':
 	case '6': case '7': case '8': case '9':
 		id = (unsigned)(letter - '0');
-		w = dv_window_find(s, id);
+		if (s->tmux && s->tabs != nullptr) {
+			auto it = s->tabs->find(id);
+			w = it == s->tabs->end() ? nullptr : it->second.active;
+		} else
+			w = dv_window_find(s, id);
 		if (w != nullptr) {
-			w->hidden = 0;		/* a hidden window comes back */
+			dv_layout_show(w, true);
 			focus_window(s, w);
 		}
 		break;
@@ -3204,13 +3585,28 @@ dv_menu_cmd(struct dv_session *s, const char *arg, int step, struct dv_peer *p)
 	}
 }
 
+static bool
+window_id(const char *number, unsigned &id)
+{
+	char *end;
+	errno = 0;
+	unsigned long value = strtoul(number, &end, 10);
+	if (number[0] < '0' || number[0] > '9' || *end != '\0' ||
+	    errno == ERANGE || value == 0 || value > UINT_MAX)
+		return false;
+	id = (unsigned)value;
+	return true;
+}
+
 static int
 manage_window(struct dv_peer *p, int argc, char **argv)
 {
 	const char *sname = nullptr;
 	unsigned id = 0;
-	int below = 0, force = 0, i = 1;
-	int splitting = strcmp(argv[0], "split-window") == 0;
+	int i = 1;
+	bool below = false, force = false;
+	bool splitting = strcmp(argv[0], "split-window") == 0 ||
+	    strcmp(argv[0], "split-pane") == 0;
 
 	for (; i < argc; i++) {
 		if (strcmp(argv[i], "--") == 0) {
@@ -3220,29 +3616,21 @@ manage_window(struct dv_peer *p, int argc, char **argv)
 		if (strcmp(argv[i], "-s") == 0 && i + 1 < argc)
 			sname = argv[++i];
 		else if (strcmp(argv[i], "-w") == 0 && i + 1 < argc) {
-			char *end;
-			const char *number = argv[++i];
-			unsigned long value;
-
-			errno = 0;
-			value = strtoul(number, &end, 10);
-			if (number[0] < '0' || number[0] > '9' || *end != '\0' ||
-			    errno == ERANGE || value == 0 || value > UINT_MAX)
+			if (!window_id(argv[++i], id))
 				return (send_reply(p, 1, "invalid window id\n"));
-			id = (unsigned)value;
 		} else if (splitting && strcmp(argv[i], "-h") == 0)
-			below = 0;
+			below = false;
 		else if (splitting && strcmp(argv[i], "-v") == 0)
-			below = 1;
+			below = true;
 		else if (!splitting && strcmp(argv[i], "-f") == 0)
-			force = 1;
+			force = true;
 		else if (argv[i][0] == '-')
 			return (send_reply(p, 1, "invalid or incomplete window option\n"));
 		else
 			break;
 	}
 	if (!splitting && i != argc)
-		return (send_reply(p, 1, "kill-window does not take a program\n"));
+		return (send_reply(p, 1, "kill-pane does not take a program\n"));
 	struct dv_session *s = sname != nullptr ? dv_session_find(sname) :
 	    (p->session != nullptr ? p->session : dv_session_default());
 	if (s == nullptr)
@@ -3251,7 +3639,8 @@ manage_window(struct dv_peer *p, int argc, char **argv)
 	if (w == nullptr)
 		return (send_reply(p, 1, "no such window\n"));
 	if (splitting) {
-		if (dv_window_split(w, below, i < argc ? argv + i : nullptr, p->cwd) == nullptr)
+		if (dv_window_split(w, below, i < argc ? argv + i : nullptr,
+		    p->cwd) == nullptr)
 			return (send_reply(p, 1, "cannot split: window too small or program could not start\n"));
 	} else {
 		if (force)
@@ -3260,6 +3649,62 @@ manage_window(struct dv_peer *p, int argc, char **argv)
 	}
 	redraw(s);
 	return (send_reply(p, 0, ""));
+}
+
+static int
+layout_command(dv_peer *p, int argc, char **argv)
+{
+	const char *sname = nullptr, *mode = nullptr;
+	unsigned source = 0, target = 0;
+	bool below = false;
+	bool setting = strcmp(argv[0], "set-mode") == 0;
+	bool joining = strcmp(argv[0], "join-pane") == 0;
+	for (int i = 1; i < argc; i++) {
+		auto arg = std::string_view(argv[i]);
+		if (arg == "-s" && i + 1 < argc)
+			sname = argv[++i];
+		else if (!setting && arg == "-w" && i + 1 < argc) {
+			if (!window_id(argv[++i], source))
+				return send_reply(p, 1, "invalid pane id\n");
+		} else if (joining && arg == "-t" && i + 1 < argc) {
+			if (!window_id(argv[++i], target))
+				return send_reply(p, 1, "invalid target pane id\n");
+		} else if (joining && (arg == "-h" || arg == "-v"))
+			below = arg == "-v";
+		else if (setting && mode == nullptr &&
+		    (arg == "tmux" || arg == "desktop" || arg == "toggle"))
+			mode = argv[i];
+		else
+			return send_reply(p, 1, "invalid layout command arguments\n");
+	}
+	auto *s = sname != nullptr ? dv_session_find(sname) :
+	    (p->session != nullptr ? p->session : dv_session_default());
+	if (s == nullptr)
+		return send_reply(p, 1, "no session\n");
+	if (setting) {
+		if (mode == nullptr)
+			return send_reply(p, 1, "usage: set-mode [-s name] tmux|desktop|toggle\n");
+		set_session_mode(s, strcmp(mode, "toggle") == 0 ? !s->tmux :
+		    strcmp(mode, "tmux") == 0);
+	} else {
+		if (s->tmux)
+			return send_reply(p, 1, "pane promotion and joining require desktop mode\n");
+		auto *w = source != 0 ? dv_window_find(s, source) : s->desktop.focused;
+		if (w == nullptr)
+			return send_reply(p, 1, "no such source pane\n");
+		if (joining) {
+			auto *dest = dv_window_find(s, target);
+			if (dest == nullptr)
+				return send_reply(p, 1, "join-pane requires a target pane (-t N)\n");
+			if (!dv_layout_join(w, dest, below))
+				return send_reply(p, 1, "cannot join: choose a pane in another window "
+				    "with room to split\n");
+		} else if (!dv_layout_break(w))
+			return send_reply(p, 1, "this pane already has its own window\n");
+		focus_window(s, w);
+	}
+	redraw(s);
+	return send_reply(p, 0, "");
 }
 
 static int
@@ -3432,10 +3877,17 @@ handle_command(struct dv_peer *p, unsigned char *payload, size_t len)
 		free(argv);
 		return (rc);
 	}
-	if (strcmp(argv[0], "split-window") == 0 || strcmp(argv[0], "kill-window") == 0) {
+	if (strcmp(argv[0], "split-window") == 0 || strcmp(argv[0], "split-pane") == 0 ||
+	    strcmp(argv[0], "kill-window") == 0 || strcmp(argv[0], "kill-pane") == 0) {
 		rc = manage_window(p, argc, argv);
 		free(argv);
 		return (rc);
+	}
+	if (strcmp(argv[0], "set-mode") == 0 || strcmp(argv[0], "break-pane") == 0 ||
+	    strcmp(argv[0], "join-pane") == 0) {
+		rc = layout_command(p, argc, argv);
+		free(argv);
+		return rc;
 	}
 
 	if (strcmp(argv[0], "list-windows") == 0) {
@@ -3457,7 +3909,7 @@ handle_command(struct dv_peer *p, unsigned char *payload, size_t len)
 			free(argv);
 			return (send_reply(p, 1, "no session\n"));
 		}
-		dv_session_destroy(s);
+		close_session(s);
 		free(argv);
 		return (send_reply(p, 0, ""));
 	}
@@ -3470,6 +3922,7 @@ handle_command(struct dv_peer *p, unsigned char *payload, size_t len)
 		}
 		sz = size_from_args(argc, argv, p->tty);
 		s = dv_session_create(sname, sz);
+		s->tmux = p->tmux_requested;
 		exec_i = cmd_skip_to_exec(argc, argv);
 		cmdv = exec_i < argc ? argv + exec_i : NULL;
 		if (dv_window_open(s, NULL, cmdv, 0, p->cwd) == NULL) {
@@ -3608,12 +4061,14 @@ handle_command(struct dv_peer *p, unsigned char *payload, size_t len)
 			if (sz.ypixel == 0)
 				sz.ypixel = DV_DEFAULT_YPIXEL;
 			s = dv_session_create(sname ? sname : "0", sz);
+			s->tmux = p->tmux_requested;
 			if (dv_window_open(s, NULL, NULL, 0, p->cwd) == NULL) {
 				dv_session_destroy(s);
 				free(argv);
 				return (send_reply(p, 1, "failed to spawn\n"));
 			}
-		}
+		} else if (p->tmux_requested)
+			set_session_mode(s, true);
 		attach_peer(p, s);
 		free(argv);
 		return (0);
@@ -3726,6 +4181,7 @@ handle_identify(struct dv_peer *p, unsigned char *payload, size_t len)
 			q += fl;
 		}
 	}
+	p->tmux_requested = q < end && *q == 1;
 	if (p->session != nullptr)
 		dv_silkie_attach(p);
 	p->identified = 1;
@@ -3803,7 +4259,8 @@ key_letter(const unsigned char *d, size_t n)
 	c = d[0];
 	if (c >= 'A' && c <= 'Z')
 		return (c - 'A' + 'a');
-	if ((c >= 'a' && c <= 'z') || (c >= '1' && c <= '9') || c == '?')
+	if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+	    c == '?' || c == '%' || c == '"')
 		return (c);
 	return (0);
 }
@@ -3889,7 +4346,7 @@ forward_input(struct dv_session *s, struct dv_window *w,
 }
 
 static void
-handle_stdin_msg(struct dv_peer *p, unsigned char *payload, size_t len)
+forward_stdin_msg(struct dv_peer *p, unsigned char *payload, size_t len)
 {
 	struct dv_window	*w;
 	struct dv_session	*s;
@@ -3909,6 +4366,12 @@ handle_stdin_msg(struct dv_peer *p, unsigned char *payload, size_t len)
 	w = s->desktop.focused;
 	if (len == 0)
 		return;
+	if (key_is_esc(payload, len) && dv_layout_cancel_drag(s))
+		return;
+	if (s->layout_notice != nullptr) {
+		s->layout_notice = nullptr;
+		redraw(s);
+	}
 
 	/* Inline title editing takes every key until Enter or Esc. */
 	if (s->title_edit) {
@@ -3968,7 +4431,7 @@ handle_stdin_msg(struct dv_peer *p, unsigned char *payload, size_t len)
 	if (s->menu_open || s->uni_open || s->quit_confirm || s->kill_confirm || s->input_mode == DV_IN_SPLIT || s->im_choose ||
 	    s->help_open || s->xfer_prompt || s->switch_open ||
 	    s->input_mode == DV_IN_REARRANGE || s->input_mode == DV_IN_POSITION ||
-	    s->input_mode == DV_IN_TILE) {
+	    s->input_mode == DV_IN_TILE || s->input_mode == DV_IN_JOIN) {
 		if (len == 1 && (payload[0] == 0x7f || payload[0] == 0x08)) {
 			dv_menu_cmd(s, "backspace", 1, p);
 			return;
@@ -4098,6 +4561,188 @@ modal_up(const struct dv_session *s)
 	    s->copy_open || s->input_mode != 0);
 }
 
+/* The prefix belongs to the client that typed it. A second C-b sends
+ * one literal C-b; any other command consumes only its own key. */
+static bool
+tmux_command(dv_peer *p, const unsigned char *data, size_t len)
+{
+	auto *s = p->session;
+	auto *w = s->desktop.focused;
+	p->tmux_prefix = false;
+	if (len == 1 && data[0] == 2)
+		return false;
+	if (w == nullptr)
+		return true;
+	int step, dx, dy;
+	const char *arrow = key_arrow(data, len, &step);
+	if (arrow != nullptr && dir_from_word(arrow, &dx, &dy)) {
+		if (len == 6 && data[3] == ';' && (data[4] == '3' || data[4] == '5')) {
+			step = data[4] == '3' ? 5 : 1;
+			dv_layout_resize_pane(w, dx * step, dy * step);
+		} else
+			focus_window(s, dv_layout_neighbor(w, dx, dy));
+		return true;
+	}
+	if (len != 1)
+		return true;
+
+	switch (data[0]) {
+	case '%': case '"':
+		if (dv_window_split(w, data[0] == '"', nullptr, p->cwd) == nullptr) {
+			s->layout_notice = "Cannot split this pane at its current size";
+			redraw(s);
+		}
+		break;
+	case 'n': case 'p': case 'l': {
+		auto &tabs = *s->tabs;
+		auto it = tabs.find(w->tab->index);
+		if (data[0] == 'l') {
+			if (s->previous_tab != nullptr)
+				focus_window(s, s->previous_tab->active);
+		} else {
+			if (data[0] == 'n') {
+				if (++it == tabs.end())
+					it = tabs.begin();
+			} else
+				it = it == tabs.begin() ? std::prev(tabs.end()) : std::prev(it);
+			focus_window(s, it->second.active);
+		}
+		break;
+	}
+	case 'o': focus_window(s, dv_layout_next_pane(w)); break;
+	case 'x': case '&':
+		s->kill_confirm = w->id;
+		s->close_confirm = true;
+		s->close_tab_confirm = data[0] == '&';
+		redraw(s);
+		break;
+	case 'c': dv_menu_cmd(s, "o", 1, p); break;
+	case 'w': dv_menu_cmd(s, "s", 1, p); break;
+	case '[': dv_menu_cmd(s, "m", 1, p); break;
+	case ']': dv_menu_cmd(s, "t", 1, p); break;
+	case 'z': case 'd': case '?': case '0': case '1': case '2':
+	case '3': case '4': case '5': case '6': case '7': case '8': case '9': {
+		char word[] = {static_cast<char>(data[0]), '\0'};
+		dv_menu_cmd(s, word, 1, p);
+		break;
+	}
+	}
+	return true;
+}
+
+static void
+handle_stdin_msg(dv_peer *p, unsigned char *payload, size_t len)
+{
+	while (len != 0) {
+		auto *s = p->session;
+		if (s != nullptr && p->display && modal_up(s) && !s->in_paste &&
+		    payload[0] != 0x1b && len > 1) {
+			p->tmux_prefix = false;
+			forward_stdin_msg(p, payload++, 1);
+			--len;
+			continue;
+		}
+		if (s == nullptr || !s->tmux || !p->display || modal_up(s) ||
+		    s->in_paste || (len >= sizeof PASTE_START &&
+		    memcmp(payload, PASTE_START, sizeof PASTE_START) == 0)) {
+			p->tmux_prefix = false;
+			forward_stdin_msg(p, payload, len);
+			return;
+		}
+		if (p->tmux_prefix) {
+			// Host escape sequences arrive as a unit. Plain input may
+			// contain the command key and subsequent application typing.
+			size_t used = payload[0] == 0x1b ? len : 1;
+			if (!tmux_command(p, payload, used))
+				forward_stdin_msg(p, payload, used);
+			payload += used;
+			len -= used;
+		} else {
+			auto *prefix = static_cast<unsigned char *>(memchr(payload, 2, len));
+			if (prefix == nullptr) {
+				forward_stdin_msg(p, payload, len);
+				return;
+			}
+			size_t used = prefix - payload;
+			forward_stdin_msg(p, payload, used);
+			p->tmux_prefix = true;
+			payload += used + 1;
+			len -= used + 1;
+		}
+	}
+}
+
+static void
+write_participant_key(dv_participant &person, const dv_key &k, std::string_view report,
+    std::string_view encoded, std::string_view legacy, std::string_view text_field)
+{
+	auto *w = person.window;
+	if (w->screen.silk_participants) {
+		std::string frame = "\033]777;keyboard-participants;v=1:op=key:participant=" +
+		    std::to_string(person.id) + ":data=";
+		frame += encoded;
+		frame += "\033\\";
+		dv_window_pty_send(w, frame.data(), frame.size());
+		return;
+	}
+	int flags = dv_screen_kbd_flags(&w->screen);
+	auto out = flags == 31 ? std::string(report) : dv_kbd_bytes(&k, flags, legacy, text_field);
+	if (!out.empty()) {
+		if (w->screen.sb_off) {
+			w->screen.sb_off = 0;
+			redraw(w->session);
+		}
+		dv_window_pty_send(w, out.data(), out.size());
+	}
+}
+
+void
+dv_participant_key(dv_participant &person, std::string_view report, std::string_view encoded)
+{
+	dv_key key{};
+	std::string text;
+	std::string_view text_field;
+	if (!dv_decode_participant_key(report, key, text, text_field))
+		return;
+	auto which = std::pair(key.final, key.code);
+	if (key.type == 1) {
+		// Silkie releases held keys on reassigning a keyboard to another pane.
+		// Keep the identity and modifiers, without retaining the associated text.
+		size_t end = report.find(';');
+		if (end == report.npos) end = report.size() - 1;
+		person.held_keys[which] = std::string(report.substr(0, end)) + ";" +
+		    std::to_string(key.mods + 1) + ":3" + char(key.final);
+	} else {
+		auto it = person.held_keys.find(which);
+		if (it != person.held_keys.end()) {
+			bool suppressed = it->second.empty();
+			if (key.type == 3)
+				person.held_keys.erase(it);
+			if (suppressed) return;
+		}
+	}
+	write_participant_key(person, key, report, encoded, text, text_field);
+}
+
+void
+dv_participant_release_keys(dv_participant &person)
+{
+	for (auto &[which, report] : person.held_keys) {
+		if (report.empty() || !person.window) continue;
+		dv_key key{};
+		std::string text;
+		std::string_view text_field;
+		if (dv_decode_participant_key(report, key, text, text_field)) {
+			dv_buf b64{};
+			b64_encode(reinterpret_cast<const unsigned char *>(report.data()), report.size(), &b64);
+			write_participant_key(person, key, report,
+			    {reinterpret_cast<const char *>(b64.data), b64.len}, text, text_field);
+			dv_buf_free(&b64);
+		}
+		report.clear();
+	}
+}
+
 /*
  * A structured key from a kitty-keyboard host. The focused window gets
  * it encoded for the keyboard flags its program pushed; a window with
@@ -4115,12 +4760,36 @@ handle_key_msg(struct dv_peer *p, unsigned char *payload, size_t len)
 
 	if (!dv_key_unpack(payload, len, &k) || s == NULL || !p->display)
 		return;
+	if (k.type == 1 && k.nlegacy == 1 && k.legacy[0] == 0x1b && dv_layout_cancel_drag(s))
+		return;
+	if (p->tmux_keys != nullptr && p->tmux_keys->contains(k.code)) {
+		if (k.type != 2)
+			p->tmux_keys->erase(k.code);
+		if (k.type != 1)
+			return;
+	}
+	if (s->tmux && !modal_up(s) && !s->in_paste && k.type != 3 &&
+	    k.nlegacy != 0) {
+		bool consumed = false;
+		if (p->tmux_prefix)
+			consumed = tmux_command(p, k.legacy, k.nlegacy);
+		else if (k.nlegacy == 1 && k.legacy[0] == 2) {
+			p->tmux_prefix = true;
+			consumed = true;
+		}
+		if (consumed) {
+			if (p->tmux_keys == nullptr)
+				p->tmux_keys = new std::unordered_set<unsigned>;
+			p->tmux_keys->insert(k.code);
+			return;
+		}
+	}
 	w = s->desktop.focused;
 	if (w != NULL && !modal_up(s) && s->im.method == DV_IM_OFF)
 		flags = dv_screen_kbd_flags(&w->screen);
 	if (flags == 0) {
 		if (k.nlegacy > 0)
-			handle_stdin_msg(p, k.legacy, k.nlegacy);
+			forward_stdin_msg(p, k.legacy, k.nlegacy);
 		return;
 	}
 	if (w->screen.sb_off > 0) {		/* typing returns to the bottom */
@@ -4313,19 +4982,11 @@ static void
 collect_dead_sessions(void)
 {
 	struct dv_session	*s, *s1;
-	struct dv_peer		*p;
 
 	TAILQ_FOREACH_SAFE(s, &dv_srv->sessions, entry, s1) {
 		if (!TAILQ_EMPTY(&s->desktop.windows))
 			continue;
-		TAILQ_FOREACH(p, &dv_srv->peers, entry) {
-			if (p->session == s) {
-				dv_conn_send(&p->conn, DV_MSG_EXIT, NULL, 0);
-				p->session = NULL;
-				p->display = 0;
-			}
-		}
-		dv_session_destroy(s);
+		close_session(s);
 	}
 }
 
@@ -4637,8 +5298,6 @@ server_load_config(void)
 	dv_config_load(&dv_cfg, dv_config_path(), NULL, NULL);
 	dv_scrollback_lines = dv_cfg.scrollback;
 	dv_backdrop_glyph = dv_cfg.backdrop;
-	if (dv_cfg.kitty_medium[0] != '\0' && getenv("ODIN_SEAT_KITTY_MEDIUM") == NULL)
-		setenv("ODIN_SEAT_KITTY_MEDIUM", dv_cfg.kitty_medium, 1);
 	if (dv_cfg.download_dir[0] != '\0' && getenv("ODIN_SEAT_DOWNLOAD_DIR") == NULL)
 		setenv("ODIN_SEAT_DOWNLOAD_DIR", dv_cfg.download_dir, 1);
 	if (dv_cfg.term[0] != '\0' && getenv("ODIN_SEAT_TERM") == NULL)

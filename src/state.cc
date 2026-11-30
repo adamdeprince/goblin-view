@@ -24,6 +24,7 @@
 #include "dv.hpp"
 #include "pstatus.hpp"
 #include "agent.hpp"
+#include "silkie_access.hpp"
 
 static void
 put_str(struct dv_buf *b, const char *key, const char *v)
@@ -116,12 +117,20 @@ write_screen(struct dv_buf *b, struct dv_screen *sc)
 	line(b, "silk %d %d %d %d %d %d %d %u %d", sc->silk_tablet, sc->silk_scroll,
 	    sc->silk_gesture, sc->silk_frame, sc->silk_latency, sc->silk_display,
 	    sc->silk_ink, sc->silk_frame_seq, sc->silk_frame_dirty);
+	if (sc->flow || sc->reading != dv_reading_hint{})
+		line(b, "flow %u %u %d %d %d", unsigned(sc->flow), unsigned(sc->reading.kind),
+		    sc->reading.line_break, sc->reading.x, sc->reading.y);
+	if (sc->silk_actions) line(b, "actions %u", sc->silk_actions);
+	if (sc->silk_selection) put_str(b, "selection", sc->silk_selection);
+	if (sc->silk_participants)
+		line(b, "participants %d", sc->silk_mouse ? 3 : 1);
 	if (sc->silk_brush != nullptr)
 		put_str(b, "sbrush", sc->silk_brush);
 	if (sc->silk_shown != nullptr)
 		put_str(b, "sshown", sc->silk_shown);
 	line(b, "sfont %u", sc->font);
 	line(b, "sdepth %u", sc->depth);
+	line(b, "inband_resize %d", sc->inband_resize);
 	line(b, "focus_report %d", sc->focus_report);
 	line(b, "pointer %d", sc->pointer_mode);
 	for (a = 0; a < 2; a++) {
@@ -218,6 +227,7 @@ dv_state_write(const char *path, const struct dv_peer *requester)
 		    s->desktop.cascade, s->desktop.focused ? s->desktop.focused->id : 0,
 		    s->broadcast);
 		put_str(&b, "name", s->name);
+		line(&b, "next-participant %llu", (unsigned long long)s->next_participant);
         if (dv_agent_listener(s) >= 0) {
             line(&b, "agent %d %d", dv_agent_listener(s), dv_agent_peer(s));
             put_str(&b, "agent_path", dv_agent_path(s));
@@ -230,7 +240,6 @@ dv_state_write(const char *path, const struct dv_peer *requester)
 			put_b64(&b, "mark", s->mark.data, s->mark.len);
 		line(&b, "im %d", s->im.method);
 		TAILQ_FOREACH(w, &s->desktop.windows, entry) {
-			unsigned	i;
 			int		k;
 
 			line(&b, "window %u %d %ld %d %d %u %u %d %d %d %d %d %d %d %u %u %u %u %d %d %u %u %d %d",
@@ -244,13 +253,17 @@ dv_state_write(const char *path, const struct dv_peer *requester)
 			put_str(&b, "cmd", w->cmd);
 			put_str(&b, "cwd", w->cwd);
 			put_str(&b, "dnd_types", w->dnd_types);
-			for (i = 0; i < w->cmdv_len; i += (unsigned)strlen(w->cmdv + i) + 1)
-				put_str(&b, "arg", w->cmdv + i);
+			for (size_t i = 0; i < w->cmdv.len;) {
+				auto *arg = reinterpret_cast<const char *>(w->cmdv.data + i);
+				put_str(&b, "arg", arg);
+				i += strlen(arg) + 1;
+			}
 			for (k = 0; k < w->npshape; k++)
 				put_str(&b, "pshape", w->pshape[k]);
 			if (w->pty_out.len > 0)
 				put_b64(&b, "pty_out", w->pty_out.data, w->pty_out.len);
 			write_screen(&b, &w->screen);
+			for (const auto &rec : dv_access_save(w)) put_str(&b,"access",rec.c_str());
             line(&b, "focus_state %d", w->focus_state);
 			if (w->selected)
 				line(&b, "selected 1");
@@ -259,6 +272,7 @@ dv_state_write(const char *path, const struct dv_peer *requester)
 				put_str(&b, "pstatus", rec.c_str());
 			line(&b, "end");
 		}
+		dv_layout_write(s, &b);
 	}
 	TAILQ_FOREACH(p, &dv_srv->peers, entry) {
 		line(&b, "peer %d %d %d %u %u %u %u %d %d %d %d", p->fd, p->display,
@@ -272,6 +286,24 @@ dv_state_write(const char *path, const struct dv_peer *requester)
 			put_str(&b, "psilkie", p->silkie_blob);
 		put_str(&b, "pcwd", p->cwd);
 		put_str(&b, "psession", p->session != NULL ? p->session->name : "");
+		for (const auto &rec : dv_access_save(p)) put_str(&b,"peer-access",rec.c_str());
+		if (p->host_actions) line(&b, "host-actions %u", p->host_actions);
+		if (p->host_selection) put_str(&b, "host-selection", p->host_selection);
+		if (p->participant_reports)
+			line(&b, "participant-reports 1");
+		if (p->participants)
+			for (const auto &[host, person] : *p->participants) {
+				line(&b, "participant %llu %llu %d %u %u %d %u %d %d %lld",
+				    (unsigned long long)host, (unsigned long long)person.id, person.joined,
+				    person.window ? person.window->id : 0, person.capture ? person.capture->id : 0,
+				    person.capture_content, person.buttons, person.px, person.py, person.scroll_resid);
+				for (const auto &[key, release] : person.held_keys)
+					put_str(&b, "participant-key", (std::to_string(host) + " " +
+					    std::to_string(key.first) + " " + std::to_string(key.second) + " " + release).c_str());
+				for (const auto &[pad, held] : person.pad_buttons)
+					if (held)
+						line(&b, "participant-pad %llu %d %d", (unsigned long long)host, pad.first, pad.second);
+			}
 		if (p->conn.out.len > 0)
 			put_b64(&b, "pout", p->conn.out.data, p->conn.out.len);
 		if (p->conn.in.len > 0)
@@ -347,6 +379,7 @@ dv_state_read(const char *path, int *requester_fd)
 	size_t			 cap = 0;
 	ssize_t			 n;
 	struct dv_session	*s = nullptr;
+	bool			 tmux = false;
 	struct dv_window	*w = nullptr;
 	struct dv_peer		*p = nullptr;
 	struct dv_size		 sz;
@@ -379,6 +412,9 @@ dv_state_read(const char *path, int *requester_fd)
 			dv_srv->listen_fd = atoi(val);
 			ok = 1;
 		} else if (strcmp(key, "session") == 0) {
+			if (s != nullptr)
+				dv_layout_restore(s, tmux);
+			tmux = false;
 			s = nullptr;
 			w = nullptr;
 			sscanf(val, "%u %u %u %u %u %u %u %d", &sz.cols, &sz.rows, &sz.xpixel,
@@ -403,6 +439,17 @@ dv_state_read(const char *path, int *requester_fd)
 			s->dirty = 1;
 		} else if (s != nullptr && strcmp(key, "host_unfocused") == 0) {
             s->host_unfocused = atoi(val);
+		} else if (s != nullptr && strcmp(key, "next-participant") == 0) {
+			s->next_participant = strtoull(val, nullptr, 10);
+		} else if (s != nullptr && strcmp(key, "layout-mode") == 0) {
+			tmux = strcmp(val, "1") == 0;
+		} else if (s != nullptr && strcmp(key, "layout-tab") == 0) {
+			if (!dv_layout_read_tab(s, val))
+				dv_log("takeover: could not read window layout for session %s", s->name);
+		} else if (s != nullptr && strcmp(key, "layout-last") == 0) {
+			dv_layout_read_last(s, val);
+        } else if (w && strcmp(key, "inband_resize") == 0) {
+            w->screen.inband_resize = atoi(val);
         } else if (w != nullptr && strcmp(key, "focus_report") == 0) {
             w->screen.focus_report = atoi(val);
         } else if (w != nullptr && strcmp(key, "focus_state") == 0) {
@@ -475,14 +522,8 @@ dv_state_read(const char *path, int *requester_fd)
 			unescape(val);
 			dv_strlcpy(w->dnd_types, val, sizeof w->dnd_types);
 		} else if (w != nullptr && strcmp(key, "arg") == 0) {
-			size_t	l;
-
 			unescape(val);
-			l = strlen(val) + 1;
-			if (w->cmdv_len + l <= sizeof w->cmdv) {
-				memcpy(w->cmdv + w->cmdv_len, val, l);
-				w->cmdv_len += (unsigned)l;
-			}
+			dv_buf_append(&w->cmdv, val, strlen(val) + 1);
 		} else if (w != nullptr && strcmp(key, "pshape") == 0) {
 			unescape(val);
 			if (w->npshape < 16) {
@@ -543,6 +584,22 @@ dv_state_read(const char *path, int *requester_fd)
 				w->screen.silk_frame_seq = seq;
 				w->screen.silk_frame_dirty = dirty;
 			}
+		} else if (w && strcmp(key, "flow") == 0) {
+			unsigned flow, kind;
+			int sep, x, y;
+			if (sscanf(val, "%u %u %d %d %d", &flow, &kind, &sep, &x, &y) == 5 && flow < 8 && kind < 8) {
+				w->screen.flow = flow;
+				w->screen.reading = {uint8_t(kind), bool(sep), x, y};
+			}
+		} else if (w && strcmp(key,"access")==0) {
+			unescape(val); dv_access_restore(w,val);
+		} else if (w && strcmp(key, "actions") == 0) {
+			w->screen.silk_actions = strtoul(val, nullptr, 10);
+		} else if (w && strcmp(key, "selection") == 0) {
+			dv_strset(&w->screen.silk_selection, val);
+		} else if (w != nullptr && strcmp(key, "participants") == 0) {
+			w->screen.silk_participants = true;
+			w->screen.silk_mouse = atoi(val) == 3;
 		} else if (w != nullptr && strcmp(key, "sbrush") == 0) {
 			unescape(val);
 			dv_strset(&w->screen.silk_brush, val);
@@ -704,6 +761,7 @@ dv_state_read(const char *path, int *requester_fd)
 			}
 			if (sc->sb_off > sc->sb_len)
 				sc->sb_off = sc->sb_len;
+			dv_access_restore_labels(w);
 			w = nullptr;
 		} else if (p != nullptr && strcmp(key, "ppointer") == 0) {
             p->pointer_caps = atoi(val) & 7;
@@ -711,6 +769,10 @@ dv_state_read(const char *path, int *requester_fd)
 			unescape(val);
 			dv_strset(&p->silkie_blob, val);
         } else if (strcmp(key, "peer") == 0) {
+			if (s != nullptr) {
+				dv_layout_restore(s, tmux);
+				s = nullptr;
+			}
 			int	fd, display, identified, features, req, vx, vy;
 			struct dv_size	t;
 
@@ -746,6 +808,46 @@ dv_state_read(const char *path, int *requester_fd)
 			unescape(val);
 			p->session = val[0] ? dv_session_find(val) : nullptr;
             if (p->session && p->display) p->session->pointer_caps |= p->pointer_caps;
+		} else if (p && strcmp(key,"peer-access")==0) {
+			unescape(val); dv_access_restore(p,val);
+		} else if (p && strcmp(key, "host-actions") == 0) {
+			p->host_actions = strtoul(val, nullptr, 10);
+		} else if (p && strcmp(key, "host-selection") == 0) {
+			dv_strset(&p->host_selection, val);
+		} else if (p && strcmp(key, "participant-reports") == 0) {
+			p->participant_reports = true;
+		} else if (p && p->session && strcmp(key, "participant") == 0) {
+			unsigned long long host, id;
+			unsigned win, capture, buttons;
+			int joined, content, px, py;
+			long long residual = 0;
+			if (sscanf(val, "%llu %llu %d %u %u %d %u %d %d %lld", &host, &id,
+			    &joined, &win, &capture, &content, &buttons, &px, &py, &residual) >= 9 && host && id) {
+				if (!p->participants) p->participants = new std::map<uint64_t, dv_participant>;
+				auto &person = (*p->participants)[host];
+				person.id = id;
+				person.joined = joined;
+				person.window = dv_window_find(p->session, win);
+				person.capture = dv_window_find(p->session, capture);
+				person.capture_content = content;
+				person.buttons = buttons;
+				person.px = px;
+				person.py = py;
+				person.scroll_resid = residual;
+			}
+		} else if (p && p->participants && strcmp(key, "participant-key") == 0) {
+			unsigned long long host;
+			unsigned code;
+			int final, offset = 0;
+			if (sscanf(val, "%llu %d %u %n", &host, &final, &code, &offset) == 3 && p->participants->contains(host)) {
+				unescape(val + offset);
+				p->participants->at(host).held_keys[{final, code}] = val + offset;
+			}
+		} else if (p && p->participants && strcmp(key, "participant-pad") == 0) {
+			unsigned long long host;
+			int device, button;
+			if (sscanf(val, "%llu %d %d", &host, &device, &button) == 3 && p->participants->contains(host))
+				p->participants->at(host).pad_buttons[{device, button}] = true;
 		} else if (p != nullptr && strcmp(key, "pout") == 0) {
 			b64_decode_into(val, &p->conn.out);
 		} else if (p != nullptr && strcmp(key, "pin") == 0) {
@@ -756,6 +858,10 @@ dv_state_read(const char *path, int *requester_fd)
 			p = nullptr;
 		}
 	}
+	if (s != nullptr)
+		dv_layout_restore(s, tmux);
+	if (!feof(f) || ferror(f))
+		ok = 0;
 	free(ln);
 	fclose(f);
 	return (ok);

@@ -12,25 +12,30 @@
 int	dv_debug;
 int	dv_mono;
 float	dv_focus_px;
+bool	dv_tmux_start;
 
 static void
 usage(void)
 {
 	fprintf(stderr,
 	    "Odin Seat — a desktop in your terminal\n"
-	    "usage: odin-seat [-ADmv] [--3d-focus=X] [-L name] [-S path] [command [args]]\n"
+	    "usage: odin-seat [-ADmv] [--tmux] [--3d-focus=X] [-L name] [-S path] [command [args]]\n"
 	    "  -A  allow the local SSH_AUTH_SOCK when the terminal has no agent\n"
 	    "  -m  paint this terminal in strict black and white (e-paper);\n"
 	    "      also ODIN_SEAT_MONO=1 in the environment\n"
 	    "  --3d-focus=X  on a terminal that shows Silkie depth, the focused\n"
 	    "      window and all it shows X pixels nearer (negative: farther)\n"
+	    "  --tmux  start or attach in tmux mode (tap Alt for the Odin menu)\n"
 	    "commands:\n"
 	    "  (none)          attach, creating a session if needed\n"
 	    "  new-session     [-d] [-x cols] [-y rows] [-s name] [cmd...]\n"
 	    "  new-window      [-s name] [cmd...]   (open a window in a session)\n"
-	    "  split-window    [-h|-v] [-s name] [-w N] [-- cmd...]\n"
+	    "  split-pane      [-h|-v] [-s name] [-w N] [-- cmd...] (also split-window)\n"
 	    "                  -h opens to the right (default); -v opens below\n"
-	    "  kill-window     [-f] [-s name] [-w N]  (-f kills hung programs)\n"
+	    "  set-mode        [-s name] tmux|desktop|toggle\n"
+	    "  break-pane      [-s name] [-w N]\n"
+	    "  join-pane       [-h|-v] [-s name] [-w N] -t N\n"
+	    "  kill-pane       [-f] [-s name] [-w N]  (also kill-window)\n"
 	    "  attach          [-s name]\n"
 	    "  list-windows    [-s name]\n"
 	    "  list-sessions\n"
@@ -59,7 +64,12 @@ is_command(const char *s)
 	return (strcmp(s, "new-session") == 0 ||
 	    strcmp(s, "new-window") == 0 ||
 	    strcmp(s, "split-window") == 0 ||
+	    strcmp(s, "split-pane") == 0 ||
+	    strcmp(s, "set-mode") == 0 ||
+	    strcmp(s, "break-pane") == 0 ||
+	    strcmp(s, "join-pane") == 0 ||
 	    strcmp(s, "kill-window") == 0 ||
+	    strcmp(s, "kill-pane") == 0 ||
 	    strcmp(s, "attach") == 0 ||
 	    strcmp(s, "refresh") == 0 ||
 	    strcmp(s, "mouse") == 0 ||
@@ -95,9 +105,12 @@ command_is_display(int argc, char **argv)
 	if (strcmp(argv[0], "attach") == 0)
 		return (1);
 	if (strcmp(argv[0], "new-session") == 0) {
-		for (i = 1; i < argc; i++) {
+		for (i = 1; i < argc && argv[i][0] == '-' && strcmp(argv[i], "--") != 0; i++) {
 			if (strcmp(argv[i], "-d") == 0)
 				return (0);
+			if (strcmp(argv[i], "-x") == 0 || strcmp(argv[i], "-y") == 0 ||
+			    strcmp(argv[i], "-s") == 0)
+				i++;
 		}
 		return (1);
 	}
@@ -135,12 +148,14 @@ main(int argc, char **argv)
 	}
 	static const struct option longopts[] = {
 		{ "3d-focus", required_argument, nullptr, 'F' },
+		{ "tmux", no_argument, nullptr, 'T' },
 		{ nullptr, 0, nullptr, 0 }
 	};
 
 	while ((opt = getopt_long(argc, argv, "+ADL:S:mvhV", longopts,
 	    nullptr)) != -1) {
 		switch (opt) {
+		case 'T': dv_tmux_start = true; break;
 		case 'F':
 			if (!dv_parse_px(optarg, &dv_focus_px)) {
 				fprintf(stderr, "odin-seat: --3d-focus: not a number "
@@ -234,7 +249,11 @@ main(int argc, char **argv)
 		if (!have_label && path_override != nullptr &&
 		    strcmp(path_override, dv_sock) == 0 && session != nullptr &&
 		    session[0] != '\0' && (strcmp(cmdv[0], "split-window") == 0 ||
-		    strcmp(cmdv[0], "kill-window") == 0 || strcmp(cmdv[0], "agent-socket") == 0)) {
+		    strcmp(cmdv[0], "split-pane") == 0 || strcmp(cmdv[0], "kill-pane") == 0 ||
+		    strcmp(cmdv[0], "kill-window") == 0 || strcmp(cmdv[0], "agent-socket") == 0 ||
+		    strcmp(cmdv[0], "set-mode") == 0 || strcmp(cmdv[0], "break-pane") == 0 ||
+		    strcmp(cmdv[0], "join-pane") == 0 || strcmp(cmdv[0], "new-window") == 0 ||
+		    strcmp(cmdv[0], "list-windows") == 0)) {
 			int explicit_session = 0;
 
 			for (int i = 1; cmdv[i] != nullptr; i++) {
@@ -244,7 +263,8 @@ main(int argc, char **argv)
 					explicit_session = 1;
 					break;
 				}
-				if (strcmp(cmdv[i], "-w") == 0 && cmdv[i + 1] != nullptr)
+				if ((strcmp(cmdv[i], "-w") == 0 || strcmp(cmdv[i], "-t") == 0) &&
+				    cmdv[i + 1] != nullptr)
 					i++;
 			}
 			if (!explicit_session) {

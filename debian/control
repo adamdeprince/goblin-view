@@ -2,7 +2,7 @@ Source: odin-seat
 Section: utils
 Priority: optional
 Maintainer: Adam DePrince <adam.deprince@gmail.com>
-Build-Depends: debhelper-compat (= 13), zlib1g-dev, libharfbuzz-dev, pkgconf | pkg-config, python3 <!nocheck>
+Build-Depends: debhelper-compat (= 13), zlib1g-dev, libharfbuzz-dev, librsvg2-dev, libexpat1-dev, libjson-c-dev, pkgconf | pkg-config, python3 <!nocheck>
 Rules-Requires-Root: no
 Standards-Version: 4.6.1
 Homepage: https://xn--hliskjlf-eza0m.goblinreactor.com/

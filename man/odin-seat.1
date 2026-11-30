@@ -1,10 +1,11 @@
 .TH ODIN-SEAT 1 2026-10-15 "Odin Seat 0.1.0" "User Commands"
 .SH NAME
 odin-seat \- terminal multiplexer
-with overlapping windows and an Alt-tap menu
+with overlapping windows, tiled panes and an Alt-tap menu
 .SH SYNOPSIS
 .B odin-seat
 .RB [ \-Dv ]
+.RB [ \-\-tmux ]
 .RB [ \-\-3d\-focus=\fIpixels\fP ]
 .RB [ \-L
 .IR name ]
@@ -17,7 +18,7 @@ with overlapping windows and an Alt-tap menu
 .B odin-seat
 keeps a desktop of overlapping terminal windows in a server process and
 paints it into the terminal you run it from.
-Each window is a terminal emulator of its own whose screen, cursor and
+Each pane is a terminal emulator of its own whose screen, cursor and
 modes live in the server, so a session survives detaching and every
 program in it keeps running.
 Run
@@ -44,6 +45,11 @@ See
 .B THE MENU KEY
 below.
 .SH OPTIONS
+.TP
+.B \-\-tmux
+Create or attach to a session in tmux mode.
+One window fills the workspace at a time and holds one or more tiled panes.
+The Alt menu remains available. Menu G switches between modes.
 .TP
 .B \-D
 Debug: a server started by this client stays in the foreground of its
@@ -144,28 +150,48 @@ creates it detached, sized
 Open another window in a session.
 Run from inside a window it acts on the desktop you are in.
 .TP
-.BI "split-window [\-h|\-v] [\-s " name "] [\-w " N "] [\-\- " program " .\|.\|.]"
-Divide the selected window and open a new program in the other half.
+.BI "split-pane [\-h|\-v] [\-s " name "] [\-w " N "] [\-\- " program " .\|.\|.]"
+Divide the selected pane and open a new program in the other half.
+The two panes share one window.
 .B \-h
 opens on the right (the default);
 .B \-v
 opens below.
-The default target is the focused window.
-Other windows keep their geometry, and both halves remain independently
-movable windows. A zoomed window splits across the whole desktop.
-If two frames and a content cell in each cannot fit, the command fails
-without changing the original window.
+The default target is the focused pane. Other windows keep their geometry.
+In desktop mode, splitting a zoomed pane gives the new pair a full-size
+floating window. Both modes require room for the new pane.
+.B split-window
+is an alias.
 .TP
-.BI "kill-window [\-f] [\-s " name "] [\-w " N ]
-Close the selected window, normally sending a hangup to its program.
+.BI "set-mode [\-s " name "] tmux|desktop|toggle"
+Set or toggle the session's mode while its programs keep running.
+.TP
+.BI "break-pane [\-s " name "] [\-w " N ]
+In desktop mode, promote pane
+.I N
+to a floating window. The default is the focused pane.
+.TP
+.BI "join-pane [\-h|\-v] [\-s " name "] [\-w " source "] \-t " target
+In desktop mode, move the source pane's whole window beside the target pane
+with
+.B \-h
+(the default) or below it with
+.BR \-v .
+The source defaults to the focused pane.
+.TP
+.BI "kill-pane [\-f] [\-s " name "] [\-w " N ]
+Close the selected pane, normally sending a hangup to its program.
 .B \-f
 instead sends SIGKILL to the foreground process group, the shell's process
 group and the shell before closing the window. It requires no confirmation;
 unsaved work in those programs is lost.
+.B kill-window
+is an alias.
 .TP
 .BI "list-windows [\-s " name ]
-One line per window: session, number, program, size, position,
-stacking order and focus.
+One line per pane with its session, ID, program, size, position,
+stacking order and focus. Grouped panes show their window number as
+.BR tab=N .
 .TP
 .B list-sessions
 One line per session with its desktop size.
@@ -271,17 +297,30 @@ Tap Alt (Option on a Mac, either side) and let go.
 Then:
 .TP
 .B O
-Open a new window, framed, on top.
+Open a new window.
 .TP
 .B C
-Close the focused window (its program is hung up).
+Close the focused pane (its program is hung up).
 .TP
 .B E
-Split the focused window: then
+Split the focused pane: then
 .B R
 opens on the right and
 .B B
 opens below; Esc cancels.
+.TP
+.BR % " and " \[dq]
+Split to the right or below directly. Both work in either mode.
+.TP
+.B G
+Switch the session between the overlapping desktop and tmux mode.
+.TP
+.B P
+Promote the focused pane to a floating window in desktop mode.
+.TP
+.B J
+Join the focused pane's window to another window in desktop mode.
+Choose R for right or B for below, then select the target pane.
 .TP
 .B K
 Force-kill the focused window's foreground job and shell after a
@@ -446,6 +485,11 @@ Leave copy mode.
 .SH MOUSE
 Click a window to select and raise it.
 Drag its frame to move it and its bottom-right corner to resize it.
+Drag a shared border to resize the panes on either side.
+Hold Alt and drag with the left mouse button to move one pane.
+Drop it near the edge of another pane to place it on that side.
+Drop on the desktop backdrop to create a floating window, or on the
+tmux status row to create a tmux window. Esc cancels the drop.
 Double-click a title bar to rename the window.
 Drag inside a window to select text; releasing copies it to the system
 clipboard.
@@ -537,9 +581,7 @@ Where received files are saved (see
 .BR ODIN_SEAT_DOWNLOAD_DIR ).
 .TP
 .B kitty-medium
-.BR shm ", " tempfile ", " file " or " direct
-(see
-.BR ODIN_SEAT_KITTY_MEDIUM ).
+Accepted for compatibility. Odin sends images inline to every display.
 .TP
 .B term
 The TERM given to programs in windows.
@@ -612,12 +654,7 @@ menu-key = ctrl-backslash
 The configuration file to read instead of the default.
 .TP
 .B ODIN_SEAT_KITTY_MEDIUM
-How images are handed to the terminal:
-.BR shm " (the default), " tempfile ", " file " or " direct .
-Use
-.B direct
-when the terminal is on the far end of a link where a local file or
-shared memory would not be, such as a nested ssh session.
+Legacy setting. Display connections always carry the image bytes inline.
 .TP
 .B ODIN_SEAT_MONO
 When set (and not 0), the same as

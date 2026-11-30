@@ -34,6 +34,7 @@ enum Phase { Hover = 0, Down = 1, Move = 2, Up = 3, Cancel = 4 };
 enum Valid { Pressure = 1, Tilt = 2, Twist = 4, Tangent = 8, Z = 16 };
 enum class Op { Invalid, Mode, Query, Cap, Event };
 struct Message {
+    uint64_t participant = 0;
     Op op = Op::Invalid;
     int mode = 0, id = 0, caps = 7, w = 0, h = 0, cw = 0, ch = 0;
     int kind = Pen, phase = Hover, device = 0, contact = 0, peer = 0;
@@ -78,7 +79,11 @@ inline bool parse(std::string_view body, Message &out) {
         const auto eq = item.find('=');
         if (eq == std::string_view::npos || eq == 0 || eq+1 == item.size()) return false;
         const auto name = item.substr(0, eq), value = item.substr(eq+1);
-        if (name == "op") {
+        if (name == "participant") {
+            if (m.participant) return false;
+            auto result = std::from_chars(value.data(), value.data() + value.size(), m.participant);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || !m.participant) return false;
+        } else if (name == "op") {
             if (have_op) return false;
             have_op = true;
             if (value == "mode") m.op = Op::Mode;
@@ -128,7 +133,7 @@ inline std::string encode(const Message &m) {
         s += "cap"; add("id", m.id); add("caps", m.caps);
         add("w", m.w); add("h", m.h); add("cw", m.cw); add("ch", m.ch); break;
     case Op::Event:
-        s += "event"; add("kind", m.kind); add("phase", m.phase);
+        s += "event"; if (m.participant) s += ":participant=" + std::to_string(m.participant); add("kind", m.kind); add("phase", m.phase);
         add("device", m.device); add("contact", m.contact); add("x", m.x); add("y", m.y);
         add("buttons", m.buttons); add("mods", m.mods); add("tool", m.tool); add("valid", m.valid);
         if (m.valid & Pressure) add("p", m.p);
