@@ -174,18 +174,44 @@ static bool decode(std::string_view s, std::string &out)
 }
 
 using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
+
+static void append_json_code_unit(std::string &text, uint32_t unit)
+{
+	constexpr char hex[] = "0123456789abcdef";
+	text += "\\u";
+	for (int shift = 12; shift >= 0; shift -= 4)
+		text += hex[(unit >> shift) & 0xf];
+}
+
 static Json parse_json(const std::string &encoded)
 {
 	std::string text;
 	if (!decode(encoded, text) || text.find('\0') != text.npos)
 		return {nullptr, json_object_put};
 	// Stream long documents in the chunks accepted by json-c's int API.
-	size_t depth = 0, max_depth = 1;
+	size_t depth = 0, max_depth = 1, copied = 0;
 	bool string = false, escaped = false;
+	std::string ascii;
 	for (size_t offset = 0; offset < text.size();) {
+		const auto start = offset;
 		uint32_t c;
 		if (!dv_text::utf8_next(text, &offset, &c))
 			return {nullptr, json_object_put};
+		// Some json-c builds reject literal UTF-8 in strict mode. Preserve the
+		// same code points as JSON escapes, including when reading our own output.
+		if (c >= 0x80) {
+			if (!string || escaped)
+				return {nullptr, json_object_put};
+			ascii.append(text, copied, start - copied);
+			if (c > 0xffff) {
+				c -= 0x10000;
+				append_json_code_unit(ascii, 0xd800 + (c >> 10));
+				c = 0xdc00 + (c & 0x3ff);
+			}
+			append_json_code_unit(ascii, c);
+			copied = offset;
+			continue;
+		}
 		if (escaped) {
 			escaped = false;
 			continue;
@@ -201,6 +227,10 @@ static Json parse_json(const std::string &encoded)
 	}
 	if (max_depth > INT_MAX)
 		return {nullptr, json_object_put};
+	if (copied) {
+		ascii.append(text, copied, text.size() - copied);
+		text = std::move(ascii);
+	}
 	auto *tok = json_tokener_new_ex(static_cast<int>(max_depth));
 	if (!tok)
 		return {nullptr, json_object_put};

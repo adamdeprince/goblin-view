@@ -130,12 +130,12 @@ def run(root):
         view = dict(text="a🌍b" + " editor text" * 1024, revision=1, name="Editor", focused=True, caret=2,
                     selection=None, visible=[0, 3], frame=[1, 1, 8, 2], rects=[])
         for path in (a, b):
-            output(path, frame("a11y", "view:view=1:data=" + quote(json.dumps(view), safe="")))
+            output(path, frame("a11y", "view:view=1:data=" + quote(json.dumps(view, ensure_ascii=False), safe="")))
             wait(lambda: len({v['view'] for v in on_host("a11y", "view")}) >= (1 if path == a else 2))
         left, right = sorted(on_host("a11y", "view"), key=lambda v: json.loads(unquote(v["data"]))["frame"][0])
         assert left["view"] != right["view"]
         update = dict(edit=[1, 2, "é"], revision=2)
-        output(b, frame("a11y", "view:view=1:data=" + quote(json.dumps(update), safe="")))
+        output(b, frame("a11y", "view:view=1:data=" + quote(json.dumps(update, ensure_ascii=False), safe="")))
         wait(lambda: any(json.loads(unquote(v["data"])).get("edit") == [1, 2, "é"] for v in on_host("a11y", "view")))
         upgrade()  # The frontend still knows the original view ID.
         os.write(master, frame("a11y", f'reveal:view={right["view"]}:revision=2:offset=1'))
